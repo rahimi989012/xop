@@ -1,106 +1,228 @@
 import json
-import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .context import TranscriptRenderer
 from .memory import ProjectMemory, TaskMemory
+from .parsing import extract_action
+from .runlog import RunLogger
 from .state import TaskState
-from .tools import default_tools, validate
+from .tools import FileTracker, default_tools, is_ignored, validate
 
-PLAN_PROMPT = """You are a coding agent working in a workspace.
-Task: {task}
-Files currently in the workspace: {files}
+SYSTEM_PROMPT = """You are a coding agent working inside a sandboxed workspace.
+
+How to work:
+- Inspect before you change: read a file before you edit it.
+- Make one small, verifiable change at a time.
+- After changing code, run something that proves the change works.
+- Never report success you have not verified by running a command.
+- Stay inside the workspace.
+
+Project instructions, when present below, override these defaults."""
+
+PLAN_PROMPT = """{static}Task: {task}
+
+Files currently in the workspace:
+{files}
 
 Reply with a short numbered plan (at most 6 steps) as plain text. Nothing else."""
 
-DECIDE_PROMPT = """Task: {task}
+DECIDE_PROMPT = """{static}Available tools (name: description schema):
+{tools}
+
+Task: {task}
+
 Plan:
 {plan}
-
-Progress so far (most recent last):
+{todos}
+Steps taken so far (oldest first; "result" is real tool output):
 {history}
-
-Available tools (name: description schema):
-{tools}
 
 Reply with ONLY one JSON object, either:
 {{"type": "tool", "tool": "<name>", "arguments": {{...}}}}
-or, once the task is actually complete:
+or, to run several independent read-only tools at once:
+{{"type": "tools", "calls": [{{"tool": "<name>", "arguments": {{...}}}}]}}
+or, once the task is complete and you have verified it:
 {{"type": "final", "content": "<final answer for the user>"}}
 No text outside the JSON object."""
 
+REPAIR_SUFFIX = """
 
-def _extract_json(text):
-    match = re.search(r"\{.*\}", text, re.DOTALL)
-    if not match:
-        raise ValueError(f"no JSON object found in model output: {text!r}")
-    return json.loads(match.group(0))
+Your previous reply could not be parsed ({error}).
+Reply with ONLY the JSON object. No prose, no code fences."""
+
+WRITE_TOOLS = ("write_file", "edit_file", "multi_edit", "delete_file", "move_file")
+RUN_TOOLS = ("run_command", "run_python")
 
 
 class CodingAgent:
     def __init__(
         self, workspace, model, tools=None, max_iterations=15, max_repeat=3,
         project_memory=None, persist_tasks=False, skill_loader=None,
-        approval=None, sandbox=None,
+        approval=None, sandbox=None, verify_command=None, max_verify_retries=2,
+        renderer=None, log_path=None, system_prompt=SYSTEM_PROMPT,
+        require_read_before_write=False, parallel_tools=True,
     ):
         self.workspace = Path(workspace).resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.model = model
         self.approval = approval
         self.sandbox = sandbox
-        self.tools = tools or default_tools(self.workspace, sandbox=sandbox, approval=approval)
+        self.file_tracker = FileTracker(enforce=require_read_before_write)
+        self.todos = []
+        self.tools = tools or default_tools(
+            self.workspace, sandbox=sandbox, approval=approval,
+            file_tracker=self.file_tracker, todos=self.todos,
+        )
         self.max_iterations = max_iterations
         self.max_repeat = max_repeat
         self.project_memory = project_memory if project_memory is not None else ProjectMemory(self.workspace)
         self.persist_tasks = persist_tasks
         self.skill_loader = skill_loader
+        self.verify_command = verify_command
+        self.max_verify_retries = max_verify_retries
+        self.renderer = renderer or self._fitted_renderer()
+        self.system_prompt = system_prompt
+        self.parallel_tools = parallel_tools
+        self.logger = RunLogger(log_path) if log_path else None
+        self._static_cache = {}
 
-    def _repo_files(self, limit=50):
-        files = [str(f.relative_to(self.workspace)) for f in self.workspace.rglob("*") if f.is_file()]
-        return files[:limit]
+    def _fitted_renderer(self):
+        context_tokens = getattr(self.model, "context_tokens", None)
+        if callable(context_tokens):
+            context_tokens = context_tokens()
+        if context_tokens:
+            return TranscriptRenderer.fit(context_tokens)
+        return TranscriptRenderer()
 
-    def _context_prefix(self, task):
-        prefix = ""
+    def _repo_files(self, limit=200):
+        files = []
+        for path in sorted(self.workspace.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(self.workspace)
+            if is_ignored(relative.parts[:-1]):
+                continue
+            files.append(str(relative))
+            if len(files) >= limit:
+                files.append("... (truncated)")
+                break
+        return "\n".join(files) if files else "(empty workspace)"
+
+    def _static_context(self, task):
+        if task in self._static_cache:
+            return self._static_cache[task]
+        prefix = f"{self.system_prompt}\n\n" if self.system_prompt else ""
         if self.project_memory is not None and self.project_memory.exists():
             prefix += f"Project instructions (AGENTS.md):\n{self.project_memory.read()}\n\n"
         if self.skill_loader is not None:
             for skill in self.skill_loader.relevant(task):
                 prefix += f"Relevant skill - {skill.name}:\n{skill.instructions}\n\n"
+        self._static_cache[task] = prefix
         return prefix
 
     def _plan(self, task):
-        prompt = self._context_prefix(task) + PLAN_PROMPT.format(task=task, files=self._repo_files())
+        prompt = PLAN_PROMPT.format(
+            static=self._static_context(task), task=task, files=self._repo_files()
+        )
         return self.model.generate(prompt)
 
     def _tool_desc(self):
         return "\n".join(
-            f"{n}: {self.tools.get(n).description} {self.tools.get(n).input_schema}"
+            f"{n}: {self.tools.get(n).description} {json.dumps(self.tools.get(n).input_schema)}"
             for n in self.tools.names()
         )
 
+    def _todo_block(self):
+        if not self.todos:
+            return ""
+        lines = "\n".join(f"  {t['status']}: {t['step']}" for t in self.todos)
+        return f"\nCurrent checklist:\n{lines}\n"
+
     def _decide(self, task, plan, state):
-        history = "\n".join(
-            f"- {o['tool']}({o['arguments']}) -> {str(o['result'])[:300]}"
-            for o in state.observations[-8:]
-        ) or "(none yet)"
-        prompt = DECIDE_PROMPT.format(task=task, plan=plan, history=history, tools=self._tool_desc())
+        prompt = DECIDE_PROMPT.format(
+            static=self._static_context(task),
+            tools=self._tool_desc(),
+            task=task,
+            plan=plan,
+            todos=self._todo_block(),
+            history=self.renderer.render(state.observations),
+        )
         raw = self.model.generate(prompt)
         try:
-            return _extract_json(raw)
-        except ValueError:
-            raw2 = self.model.generate(prompt + "\n\nYour last reply was not valid JSON. Reply with ONLY the JSON object.")
-            return _extract_json(raw2)
+            return extract_action(raw)
+        except ValueError as e:
+            raw2 = self.model.generate(prompt + REPAIR_SUFFIX.format(error=e))
+            return extract_action(raw2)
 
     def _is_looping(self, state):
-        if len(state.observations) < self.max_repeat:
-            return False
-        last = state.observations[-self.max_repeat:]
-        sig = {(o["tool"], json.dumps(o["arguments"], sort_keys=True)) for o in last}
-        return len(sig) == 1
+        def sig(o):
+            return (o["tool"], json.dumps(o["arguments"], sort_keys=True, default=str))
+
+        obs = state.observations
+        if len(obs) >= self.max_repeat:
+            if len({sig(o) for o in obs[-self.max_repeat:]} ) == 1:
+                return True
+        window = 2 * self.max_repeat
+        if len(obs) >= window:
+            recent = [sig(o) for o in obs[-window:]]
+            if len(set(recent)) == 2 and recent[::2].count(recent[0]) == self.max_repeat:
+                return True
+        return False
+
+    def _calls_from(self, action):
+        if action.get("type") == "tools":
+            calls = action.get("calls") or []
+            return [c for c in calls if isinstance(c, dict)]
+        return [{"tool": action.get("tool"), "arguments": action.get("arguments", {})}]
+
+    def _run_one(self, tool_name, args):
+        tool = self.tools.get(tool_name)
+        if tool is None:
+            known = ", ".join(self.tools.names())
+            return {"status": "error", "error": f"unknown tool {tool_name!r}; available tools: {known}"}, False
+        try:
+            validate(tool.input_schema, args)
+            return tool.execute(**args), True
+        except Exception as e:
+            return {"status": "error", "error": f"{type(e).__name__}: {e}"}, False
+
+    def _execute(self, calls):
+        resolved = [(c.get("tool"), c.get("arguments") or {}) for c in calls]
+        read_only = all(
+            self.tools.get(name) is not None and self.tools.get(name).read_only
+            for name, _ in resolved
+        )
+        if self.parallel_tools and read_only and len(resolved) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(resolved))) as pool:
+                futures = [pool.submit(self._run_one, name, args) for name, args in resolved]
+                outcomes = [f.result() for f in futures]
+        else:
+            outcomes = [self._run_one(name, args) for name, args in resolved]
+        return [(name, args, result, ok) for (name, args), (result, ok) in zip(resolved, outcomes)]
+
+    def _resolve_verify_command(self):
+        if self.verify_command != "auto":
+            return self.verify_command
+        commands = self.project_memory.test_commands() if self.project_memory else []
+        return commands[0] if commands else None
+
+    def _verify(self):
+        command = self._resolve_verify_command()
+        if not command:
+            return None
+        tool = self.tools.get("run_command")
+        if tool is None:
+            return None
+        result = tool.execute(command=command, timeout=300)
+        ok = isinstance(result, dict) and result.get("exit_code") == 0
+        return {"command": command, "ok": ok, "result": result}
 
     def run_stream(self, task, resume_state=None):
         if resume_state is not None:
             state = resume_state
             start_step = state.current_step
+            self.todos[:] = state.todos
             yield {"type": "resumed", "task_id": state.task_id, "step": start_step}
         else:
             state = TaskState(goal=task)
@@ -109,9 +231,14 @@ class CodingAgent:
             yield {"type": "plan", "plan": state.plan}
             start_step = 0
 
+        if self.logger:
+            self.logger.start(state, task)
+
         task_memory = TaskMemory(self.workspace, state.task_id) if self.persist_tasks else None
         if task_memory:
             task_memory.save(state)
+
+        verify_failures = 0
 
         for i in range(start_step, self.max_iterations):
             state.current_step = i
@@ -121,43 +248,72 @@ class CodingAgent:
             except ValueError as e:
                 state.errors.append(str(e))
                 state.status = "error"
+                if self.logger:
+                    self.logger.event(state, "parse_error", {"error": str(e)})
                 yield {"type": "error", "error": str(e)}
                 break
 
             if action.get("type") == "final":
+                answer = action.get("content", "")
+                verify = self._verify()
+                if verify is not None:
+                    yield {"type": "verify_result", "ok": verify["ok"], "result": verify["result"]}
+                    if self.logger:
+                        self.logger.event(state, "verify", {"ok": verify["ok"], "command": verify["command"]})
+                    if not verify["ok"]:
+                        verify_failures += 1
+                        state.observations.append({
+                            "tool": "verify",
+                            "arguments": {"command": verify["command"]},
+                            "result": verify["result"],
+                        })
+                        if verify_failures > self.max_verify_retries:
+                            state.status = "verification_failed"
+                            state.final_answer = answer
+                            yield {"type": "error", "error": "verification kept failing"}
+                            break
+                        if task_memory:
+                            task_memory.save(state)
+                        continue
                 state.status = "done"
-                state.final_answer = action.get("content", "")
-                yield {"type": "completed", "answer": state.final_answer}
+                state.final_answer = answer
+                if self.logger:
+                    self.logger.event(state, "completed", {"answer": answer[:400]})
+                yield {"type": "completed", "answer": answer}
                 break
 
-            tool_name = action.get("tool")
-            args = action.get("arguments", {})
-            yield {"type": "tool_call", "tool": tool_name, "arguments": args}
-            tool = self.tools.get(tool_name)
+            calls = self._calls_from(action)
+            if not calls or not any(c.get("tool") for c in calls):
+                message = f"action had no usable tool call: {action!r}"
+                state.errors.append(message)
+                state.observations.append({"tool": None, "arguments": {}, "result": {"status": "error", "error": message}})
+                yield {"type": "error", "error": message}
+                continue
 
-            if tool is None:
-                result = {"status": "error", "error": f"unknown tool {tool_name!r}"}
-                state.failed_steps.append(action)
-            else:
-                try:
-                    validate(tool.input_schema, args)
-                    result = tool.execute(**args)
-                    state.completed_steps.append(action)
-                    if tool.name in ("write_file", "edit_file", "delete_file", "move_file"):
+            for name, args in [(c.get("tool"), c.get("arguments") or {}) for c in calls]:
+                yield {"type": "tool_call", "tool": name, "arguments": args}
+
+            for name, args, result, ok in self._execute(calls):
+                if ok:
+                    state.completed_steps.append({"tool": name, "arguments": args})
+                    if name in WRITE_TOOLS:
                         changed = args.get("path") or args.get("dst")
-                        state.files_changed.append(changed)
-                        yield {"type": "file_changed", "path": changed}
-                    if tool.name in ("run_command", "run_python"):
+                        if changed:
+                            state.files_changed.append(changed)
+                            yield {"type": "file_changed", "path": changed}
+                    if name in RUN_TOOLS:
                         state.tests_run.append({"arguments": args, "result": result})
                         yield {"type": "test_result", "result": result}
-                except Exception as e:
-                    result = {"status": "error", "error": str(e)}
-                    state.failed_steps.append(action)
-                    state.errors.append(str(e))
+                else:
+                    state.failed_steps.append({"tool": name, "arguments": args})
+                    state.errors.append(result.get("error", "tool failed"))
 
-            yield {"type": "tool_result", "tool": tool_name, "result": result}
-            state.observations.append({"tool": tool_name, "arguments": args, "result": result})
+                yield {"type": "tool_result", "tool": name, "result": result}
+                state.observations.append({"tool": name, "arguments": args, "result": result})
+                if self.logger:
+                    self.logger.event(state, "tool", {"tool": name, "ok": ok})
 
+            state.todos = list(self.todos)
             if task_memory:
                 task_memory.save(state)
 
@@ -172,8 +328,11 @@ class CodingAgent:
         if state.status == "in_progress":
             state.status = "incomplete"
 
+        state.todos = list(self.todos)
         if task_memory:
             task_memory.save(state)
+        if self.logger:
+            self.logger.finish(state)
 
         yield {"type": "done", "state": state}
 

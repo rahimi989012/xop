@@ -38,6 +38,9 @@ class LocalGPTProvider(LLMProvider):
         prefix_page_size=16,
         expert_offload=False,
         nvme_dir=None,
+        chat_format=True,
+        stop_on_assistant_end=True,
+        logits_processor=None,
     ):
         _ensure_gptpkg_on_path()
 
@@ -105,6 +108,11 @@ class LocalGPTProvider(LLMProvider):
 
         self.max_new_tokens = max_new_tokens
         self.num_draft_tokens = num_draft_tokens
+        self.chat_format = chat_format
+        self.logits_processor = logits_processor
+        self.stop_ids = (
+            [self.tokenizer.assistant_end_id] if stop_on_assistant_end else None
+        )
         self.sampling_kwargs = {
             "temperature": temperature,
             "top_k": top_k,
@@ -121,8 +129,18 @@ class LocalGPTProvider(LLMProvider):
                 self.model, self.tokenizer, page_size=prefix_page_size
             )
 
+    @property
+    def context_tokens(self):
+        return getattr(self.model, "max_length", None)
+
     def _predict(self, prompt):
         from gptmodel.generation import predict, speculative_predict
+
+        kwargs = dict(
+            max_new_tokens=self.max_new_tokens,
+            stop_ids=self.stop_ids,
+            **self.sampling_kwargs,
+        )
 
         if self.draft_model is not None:
             return speculative_predict(
@@ -131,9 +149,8 @@ class LocalGPTProvider(LLMProvider):
                 self.tokenizer,
                 prompt,
                 self.device,
-                max_new_tokens=self.max_new_tokens,
                 num_draft_tokens=self.num_draft_tokens,
-                **self.sampling_kwargs,
+                **kwargs,
             )
 
         if self._prefix_generator is not None:
@@ -145,8 +162,8 @@ class LocalGPTProvider(LLMProvider):
                 prompt,
                 self.device,
                 generator=self._prefix_generator,
-                max_new_tokens=self.max_new_tokens,
-                **self.sampling_kwargs,
+                logits_processor=self.logits_processor,
+                **kwargs,
             )
 
         return predict(
@@ -154,20 +171,39 @@ class LocalGPTProvider(LLMProvider):
             self.tokenizer,
             prompt,
             self.device,
-            max_new_tokens=self.max_new_tokens,
-            **self.sampling_kwargs,
+            logits_processor=self.logits_processor,
+            **kwargs,
         )
 
+    def _render(self, messages):
+        if not self.chat_format:
+            return "\n\n".join(m.get("content", "") for m in messages)
+        prompt = ""
+        pending_system = []
+        for m in messages:
+            role = m.get("role")
+            content = (m.get("content") or "").strip()
+            if role == "system":
+                pending_system.append(content)
+                continue
+            if role == "assistant":
+                prompt += f"<assistant>{content}</assistant>"
+                continue
+            if pending_system:
+                content = "\n\n".join(pending_system + [content])
+                pending_system = []
+            prompt += f"<user>{content}</user>"
+        if pending_system:
+            prompt = "<user>" + "\n\n".join(pending_system) + "</user>" + prompt
+        if not prompt.endswith("</assistant>"):
+            prompt += "<assistant>"
+        return prompt
+
     def generate(self, prompt):
-        return self._predict(prompt.strip())
+        return self._predict(self._render([{"role": "user", "content": prompt}]))
 
     def chat(self, messages):
-        prompt = ""
-        for m in messages:
-            if m.get("role") == "user":
-                prompt += "<user>" + m["content"].strip() + "</user>"
-        prompt += "<assistant>"
-        return self._predict(prompt)
+        return self._predict(self._render(messages))
 
 
 class NotebookModelProvider(LLMProvider):

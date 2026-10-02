@@ -160,11 +160,12 @@ def train_epoch(
 
     avg_loss = metrics["loss"] / max(metrics["batches"], 1)
     n_updates = max(metrics["batches"] // max(accumulation_steps, 1), 1)
+    total_elapsed = time.time() - epoch_start
     epoch_metrics = {
         "loss": avg_loss,
         "perplexity": math.exp(min(avg_loss, 20)),
         "accuracy": metrics["correct"] / max(metrics["label_tokens"], 1),
-        "tokens_per_sec": metrics["tokens"] / (time.time() - epoch_start),
+        "tokens_per_sec": metrics["tokens"] / total_elapsed if total_elapsed > 0 else 0.0,
         "grad_norm": metrics["grad_norm"] / n_updates,
         "label_tokens": metrics["label_tokens"],
     }

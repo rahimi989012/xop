@@ -1,22 +1,101 @@
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 
 from .tool_base import Tool, ToolRegistry, validate, safe_path
 
+IGNORED_DIRS = {
+    ".git", ".hg", ".svn", "__pycache__", ".myagent", ".myagent_tmp", ".ruff_cache",
+    ".pytest_cache", ".mypy_cache", "node_modules", ".venv", "venv", "env", ".idea",
+    ".vscode", ".tox", "dist", "build", ".egg-info",
+}
+
+MAX_SEARCH_BYTES = 2_000_000
+POSIX_SHELL = shutil.which("bash") or shutil.which("sh")
+
+
+def is_ignored(relative_parts):
+    return bool(set(relative_parts) & IGNORED_DIRS)
+
+
+class FileTracker:
+    def __init__(self, enforce=False):
+        self.enforce = enforce
+        self.seen = {}
+
+    def _stamp(self, path):
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def record_read(self, path):
+        self.seen[str(path)] = self._stamp(path)
+
+    def record_write(self, path):
+        self.seen[str(path)] = self._stamp(path)
+
+    def check_write(self, path):
+        key = str(path)
+        exists = path.exists()
+        if key not in self.seen:
+            if self.enforce and exists:
+                raise ValueError(
+                    f"refusing to modify {path.name} before reading it; call read_file first"
+                )
+            return
+        if exists and self.seen[key] is not None and self._stamp(path) != self.seen[key]:
+            raise ValueError(
+                f"{path.name} changed on disk since you read it; read it again before editing"
+            )
+
 
 class ReadFileTool(Tool):
     name = "read_file"
-    description = "Read a file's contents"
-    input_schema = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+    description = "Read a file. offset is a 0-based line index, limit a line count; omit both for the whole file."
+    read_only = True
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "offset": {"type": "integer"},
+            "limit": {"type": "integer"},
+            "line_numbers": {"type": "boolean"},
+        },
+        "required": ["path"],
+    }
 
-    def __init__(self, workspace):
+    def __init__(self, workspace, file_tracker=None):
         self.workspace = workspace
+        self.file_tracker = file_tracker
 
-    def execute(self, path):
-        return safe_path(self.workspace, path).read_text()
+    def execute(self, path, offset=0, limit=0, line_numbers=False):
+        p = safe_path(self.workspace, path)
+        if not p.exists():
+            raise ValueError(f"file not found: {path}")
+        if p.is_dir():
+            raise ValueError(f"{path} is a directory; use list_files")
+        text = p.read_text(errors="replace")
+        if self.file_tracker is not None:
+            self.file_tracker.record_read(p)
+        if not offset and not limit and not line_numbers:
+            return text
+
+        lines = text.splitlines()
+        start = max(0, offset)
+        end = len(lines) if limit <= 0 else min(len(lines), start + limit)
+        chosen = lines[start:end]
+        if line_numbers:
+            width = len(str(max(end, 1)))
+            body = "\n".join(f"{start + i + 1:>{width}}  {line}" for i, line in enumerate(chosen))
+        else:
+            body = "\n".join(chosen)
+        if end < len(lines):
+            body += f"\n... ({len(lines) - end} more lines, continue with offset={end})"
+        return body
 
 
 class WriteFileTool(Tool):
@@ -28,49 +107,133 @@ class WriteFileTool(Tool):
         "required": ["path", "content"],
     }
 
-    def __init__(self, workspace):
+    def __init__(self, workspace, file_tracker=None):
         self.workspace = workspace
+        self.file_tracker = file_tracker
 
     def execute(self, path, content):
         p = safe_path(self.workspace, path)
+        if self.file_tracker is not None:
+            self.file_tracker.check_write(p)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
+        if self.file_tracker is not None:
+            self.file_tracker.record_write(p)
         return f"wrote {len(content)} chars to {path}"
 
 
 class EditFileTool(Tool):
     name = "edit_file"
-    description = "Replace one exact occurrence of a string in a file"
+    description = "Replace an exact string in a file. Fails unless the string occurs once, unless replace_all is true."
     input_schema = {
         "type": "object",
-        "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
+        "properties": {
+            "path": {"type": "string"},
+            "old": {"type": "string"},
+            "new": {"type": "string"},
+            "replace_all": {"type": "boolean"},
+        },
         "required": ["path", "old", "new"],
+    }
+
+    def __init__(self, workspace, file_tracker=None):
+        self.workspace = workspace
+        self.file_tracker = file_tracker
+
+    def execute(self, path, old, new, replace_all=False):
+        p = safe_path(self.workspace, path)
+        if not p.exists():
+            raise ValueError(f"file not found: {path}")
+        if old == new:
+            raise ValueError("old and new are identical; nothing to do")
+        text = p.read_text()
+        count = text.count(old)
+        if count == 0:
+            raise ValueError(
+                f"old string not found in {path}; read the file and copy the exact text, including indentation"
+            )
+        if count > 1 and not replace_all:
+            raise ValueError(
+                f"old string appears {count} times in {path}; include more surrounding context "
+                f"to make it unique, or pass replace_all true"
+            )
+        if self.file_tracker is not None:
+            self.file_tracker.check_write(p)
+        p.write_text(text.replace(old, new) if replace_all else text.replace(old, new, 1))
+        if self.file_tracker is not None:
+            self.file_tracker.record_write(p)
+        return f"edited {path} ({count if replace_all else 1} replacement)"
+
+
+class MultiEditTool(Tool):
+    name = "multi_edit"
+    description = (
+        "Apply several edits to one file in order, all or nothing. "
+        "edits is a list of objects with keys old, new and optional replace_all."
+    )
+    input_schema = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "edits": {"type": "array"}},
+        "required": ["path", "edits"],
+    }
+
+    def __init__(self, workspace, file_tracker=None):
+        self.workspace = workspace
+        self.file_tracker = file_tracker
+
+    def execute(self, path, edits):
+        p = safe_path(self.workspace, path)
+        if not p.exists():
+            raise ValueError(f"file not found: {path}")
+        if not edits:
+            raise ValueError("edits is empty")
+        text = p.read_text()
+        for i, edit in enumerate(edits, 1):
+            if not isinstance(edit, dict) or "old" not in edit or "new" not in edit:
+                raise ValueError(f"edit {i} must be an object with keys old and new")
+            old, new = edit["old"], edit["new"]
+            count = text.count(old)
+            if count == 0:
+                raise ValueError(f"edit {i}: old string not found; no edits applied")
+            if count > 1 and not edit.get("replace_all"):
+                raise ValueError(f"edit {i}: old string appears {count} times; no edits applied")
+            text = text.replace(old, new) if edit.get("replace_all") else text.replace(old, new, 1)
+        if self.file_tracker is not None:
+            self.file_tracker.check_write(p)
+        p.write_text(text)
+        if self.file_tracker is not None:
+            self.file_tracker.record_write(p)
+        return f"applied {len(edits)} edits to {path}"
+
+
+class ListFilesTool(Tool):
+    name = "list_files"
+    description = "List files under a directory in the workspace, skipping caches and version control"
+    read_only = True
+    input_schema = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+        "required": [],
     }
 
     def __init__(self, workspace):
         self.workspace = workspace
 
-    def execute(self, path, old, new):
+    def execute(self, path=".", limit=400):
         p = safe_path(self.workspace, path)
-        text = p.read_text()
-        count = text.count(old)
-        if count != 1:
-            raise ValueError(f"expected exactly 1 match for old string, found {count}")
-        p.write_text(text.replace(old, new, 1))
-        return f"edited {path}"
-
-
-class ListFilesTool(Tool):
-    name = "list_files"
-    description = "List files under a directory in the workspace"
-    input_schema = {"type": "object", "properties": {"path": {"type": "string"}}, "required": []}
-
-    def __init__(self, workspace):
-        self.workspace = workspace
-
-    def execute(self, path="."):
-        p = safe_path(self.workspace, path)
-        return sorted(str(f.relative_to(self.workspace)) for f in p.rglob("*") if f.is_file())
+        if not p.exists():
+            raise ValueError(f"path not found: {path}")
+        found = []
+        for f in sorted(p.rglob("*")):
+            if not f.is_file():
+                continue
+            relative = f.relative_to(self.workspace)
+            if is_ignored(relative.parts[:-1]):
+                continue
+            found.append(str(relative))
+        if limit > 0 and len(found) > limit:
+            return found[:limit] + [f"... ({len(found) - limit} more files)"]
+        return found
 
 
 class DeleteFileTool(Tool):
@@ -82,7 +245,12 @@ class DeleteFileTool(Tool):
         self.workspace = workspace
 
     def execute(self, path):
-        safe_path(self.workspace, path).unlink()
+        p = safe_path(self.workspace, path)
+        if not p.exists():
+            raise ValueError(f"file not found: {path}")
+        if p.is_dir():
+            raise ValueError(f"{path} is a directory; delete_file only removes files")
+        p.unlink()
         return f"deleted {path}"
 
 
@@ -101,6 +269,8 @@ class MoveFileTool(Tool):
     def execute(self, src, dst):
         s = safe_path(self.workspace, src)
         d = safe_path(self.workspace, dst)
+        if not s.exists():
+            raise ValueError(f"file not found: {src}")
         d.parent.mkdir(parents=True, exist_ok=True)
         s.rename(d)
         return f"moved {src} -> {dst}"
@@ -108,26 +278,79 @@ class MoveFileTool(Tool):
 
 class SearchTextTool(Tool):
     name = "search_text"
-    description = "Regex search across files under the workspace"
+    description = "Regex search across workspace files. glob defaults to every text file; caches are skipped."
+    read_only = True
     input_schema = {
         "type": "object",
-        "properties": {"pattern": {"type": "string"}, "glob": {"type": "string"}},
+        "properties": {
+            "pattern": {"type": "string"},
+            "glob": {"type": "string"},
+            "max_results": {"type": "integer"},
+        },
         "required": ["pattern"],
     }
 
     def __init__(self, workspace):
         self.workspace = workspace
 
-    def execute(self, pattern, glob="**/*.py"):
-        rx = re.compile(pattern)
+    def execute(self, pattern, glob="**/*", max_results=200):
+        try:
+            rx = re.compile(pattern)
+        except re.error as e:
+            raise ValueError(f"invalid regex {pattern!r}: {e}")
+        limit = max_results if max_results > 0 else 200
         hits = []
-        for f in self.workspace.glob(glob):
+        for f in sorted(self.workspace.glob(glob)):
             if not f.is_file():
                 continue
-            for i, line in enumerate(f.read_text(errors="ignore").splitlines(), 1):
+            relative = f.relative_to(self.workspace)
+            if is_ignored(relative.parts[:-1]):
+                continue
+            try:
+                if f.stat().st_size > MAX_SEARCH_BYTES:
+                    continue
+                text = f.read_text()
+            except (OSError, UnicodeDecodeError):
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
                 if rx.search(line):
-                    hits.append(f"{f.relative_to(self.workspace)}:{i}: {line.strip()}")
-        return hits[:200]
+                    hits.append(f"{relative}:{i}: {line.strip()[:300]}")
+                    if len(hits) >= limit:
+                        hits.append(f"... (stopped at {limit} matches)")
+                        return hits
+        return hits
+
+
+class TodoTool(Tool):
+    name = "update_plan"
+    description = (
+        "Record the checklist for this task. steps is the full ordered list of short step "
+        "descriptions; done is the 1-based indices already finished."
+    )
+    input_schema = {
+        "type": "object",
+        "properties": {"steps": {"type": "array"}, "done": {"type": "array"}},
+        "required": ["steps"],
+    }
+
+    def __init__(self, todos):
+        self.todos = todos
+
+    def execute(self, steps, done=None):
+        finished = {int(d) for d in (done or []) if isinstance(d, (int, float))}
+        updated = []
+        active = False
+        for i, step in enumerate(steps, 1):
+            if i in finished:
+                status = "done"
+            elif not active:
+                status = "in_progress"
+                active = True
+            else:
+                status = "pending"
+            updated.append({"step": str(step), "status": status})
+        self.todos[:] = updated
+        return {"todos": updated, "remaining": sum(1 for t in updated if t["status"] != "done")}
 
 
 DANGEROUS_PATTERNS = [
@@ -139,6 +362,37 @@ DANGEROUS_PATTERNS = [
     r"git\s+push\s+.*(--force|-f\b)",
     r"chmod\s+-R\s+777\s+/",
 ]
+
+PYTHON_DANGEROUS_PATTERNS = DANGEROUS_PATTERNS + [
+    r"shutil\.rmtree\s*\(\s*[\"'][/\\][\"']",
+    r"shutil\.rmtree\s*\(\s*(?:os\.sep|Path\s*\(\s*[\"'][/\\][\"'])",
+]
+
+
+def screen(command, patterns):
+    for pattern in patterns:
+        if re.search(pattern, command):
+            return pattern
+    return None
+
+
+def run_local(argv, cwd, timeout, shell=False):
+    start = time.time()
+    try:
+        proc = subprocess.run(
+            argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, shell=shell
+        )
+        return {
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "exit_code": proc.returncode,
+            "duration": time.time() - start,
+            "sandbox": "none",
+        }
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout", "duration": timeout}
+    except (FileNotFoundError, OSError) as e:
+        return {"status": "error", "error": str(e)}
 
 
 class TerminalTool(Tool):
@@ -156,9 +410,9 @@ class TerminalTool(Tool):
         self.approval = approval
 
     def execute(self, command, timeout=30):
-        for pat in DANGEROUS_PATTERNS:
-            if re.search(pat, command):
-                return {"status": "blocked", "reason": pat, "command": command}
+        hit = screen(command, DANGEROUS_PATTERNS)
+        if hit:
+            return {"status": "blocked", "reason": hit, "command": command}
 
         if self.approval is not None and self.approval.policy.needs_approval(command):
             if not self.approval.request(f"run_command: {command}", "matches a risk pattern requiring approval"):
@@ -167,22 +421,9 @@ class TerminalTool(Tool):
         if self.sandbox is not None:
             return self.sandbox.run(command, cwd=str(self.workspace), timeout=timeout)
 
-        start = time.time()
-        try:
-            proc = subprocess.run(
-                shlex.split(command), cwd=self.workspace, capture_output=True, text=True, timeout=timeout
-            )
-            return {
-                "stdout": proc.stdout,
-                "stderr": proc.stderr,
-                "exit_code": proc.returncode,
-                "duration": time.time() - start,
-                "sandbox": "none",
-            }
-        except subprocess.TimeoutExpired:
-            return {"status": "timeout", "duration": timeout}
-        except FileNotFoundError as e:
-            return {"status": "error", "error": str(e)}
+        if POSIX_SHELL:
+            return run_local([POSIX_SHELL, "-c", command], self.workspace, timeout)
+        return run_local(command, self.workspace, timeout, shell=True)
 
 
 class PythonTool(Tool):
@@ -194,11 +435,20 @@ class PythonTool(Tool):
         "required": ["code"],
     }
 
-    def __init__(self, workspace, sandbox=None):
+    def __init__(self, workspace, sandbox=None, approval=None):
         self.workspace = workspace
         self.sandbox = sandbox
+        self.approval = approval
 
     def execute(self, code, timeout=30):
+        hit = screen(code, PYTHON_DANGEROUS_PATTERNS)
+        if hit:
+            return {"status": "blocked", "reason": hit}
+
+        if self.approval is not None and self.approval.policy.needs_approval(code):
+            if not self.approval.request("run_python snippet", "code matches a risk pattern requiring approval"):
+                return {"status": "denied"}
+
         if self.sandbox is not None:
             tmp_dir = self.workspace / ".myagent_tmp"
             tmp_dir.mkdir(exist_ok=True)
@@ -206,32 +456,20 @@ class PythonTool(Tool):
             tmp_file.write_text(code)
             try:
                 return self.sandbox.run(
-                    f"\"{sys.executable}\" {tmp_file.relative_to(self.workspace)}", cwd=str(self.workspace), timeout=timeout
+                    f"\"{sys.executable}\" {tmp_file.relative_to(self.workspace)}",
+                    cwd=str(self.workspace), timeout=timeout,
                 )
             finally:
                 tmp_file.unlink(missing_ok=True)
 
-        start = time.time()
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", code], cwd=self.workspace, capture_output=True, text=True, timeout=timeout
-            )
-            return {
-                "stdout": proc.stdout,
-                "stderr": proc.stderr,
-                "exit_code": proc.returncode,
-                "duration": time.time() - start,
-                "sandbox": "none",
-            }
-        except subprocess.TimeoutExpired:
-            return {"status": "timeout", "duration": timeout}
+        return run_local([sys.executable, "-c", code], self.workspace, timeout)
 
 
 class GitTool(Tool):
     name = "git"
     description = "Run a git subcommand (status/diff/log/branch/checkout/add/commit/push) in the workspace. push requires an approval manager."
     input_schema = {"type": "object", "properties": {"args": {"type": "string"}}, "required": ["args"]}
-    ALLOWED = {"status", "diff", "log", "branch", "checkout", "add", "commit", "push"}
+    ALLOWED = {"status", "diff", "log", "branch", "checkout", "add", "commit", "push", "show", "stash"}
 
     def __init__(self, workspace, approval=None):
         self.workspace = workspace
@@ -243,7 +481,7 @@ class GitTool(Tool):
             return {"status": "blocked", "reason": "subcommand not allowed", "args": args}
 
         if parts[0] == "push":
-            if "--force" in parts or "-f" in parts:
+            if "--force" in parts or "-f" in parts or "--force-with-lease" in parts:
                 return {"status": "blocked", "reason": "force push not allowed", "args": args}
             if self.approval is None:
                 return {"status": "blocked", "reason": "push requires an ApprovalManager, none configured", "args": args}
@@ -254,11 +492,15 @@ class GitTool(Tool):
         return {"stdout": proc.stdout, "stderr": proc.stderr, "exit_code": proc.returncode}
 
 
-def default_tools(workspace, sandbox=None, approval=None):
+def default_tools(workspace, sandbox=None, approval=None, file_tracker=None, todos=None):
     registry = ToolRegistry()
-    for cls in [ReadFileTool, WriteFileTool, EditFileTool, ListFilesTool, DeleteFileTool, MoveFileTool, SearchTextTool]:
+    for cls in [ReadFileTool, WriteFileTool, EditFileTool, MultiEditTool]:
+        registry.register(cls(workspace, file_tracker=file_tracker))
+    for cls in [ListFilesTool, DeleteFileTool, MoveFileTool, SearchTextTool]:
         registry.register(cls(workspace))
     registry.register(TerminalTool(workspace, sandbox=sandbox, approval=approval))
-    registry.register(PythonTool(workspace, sandbox=sandbox))
+    registry.register(PythonTool(workspace, sandbox=sandbox, approval=approval))
     registry.register(GitTool(workspace, approval=approval))
+    if todos is not None:
+        registry.register(TodoTool(todos))
     return registry

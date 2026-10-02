@@ -161,9 +161,13 @@ class PrefixedGenerator:
         top_p=0.9,
         min_p=None,
         repetition_penalty=1.2,
+        stop_ids=None,
+        logits_processor=None,
     ):
         device = prompt_ids.device
         self.model.eval()
+
+        stop = {self.tokenizer.eos_id} | set(stop_ids or ())
 
         token_ids = prompt_ids[0].tolist()
 
@@ -202,10 +206,13 @@ class PrefixedGenerator:
             )
             step_logits = apply_repetition_penalty(step_logits, gen_tensor, repetition_penalty)
 
+            if logits_processor is not None:
+                step_logits = logits_processor(generated, step_logits)
+
             token = apply_sampling(step_logits, temperature, top_k, top_p, min_p)
             token_id = token.item()
 
-            if token_id == self.tokenizer.eos_id:
+            if token_id in stop:
                 break
 
             generated.append(token_id)

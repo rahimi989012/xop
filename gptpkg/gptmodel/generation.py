@@ -30,11 +30,15 @@ def generate(
     top_k=50,
     top_p=0.9,
     min_p=None,
-    repetition_penalty=1.2
+    repetition_penalty=1.2,
+    stop_ids=None,
+    logits_processor=None
 ):
     device = prompt_ids.device
 
     model.eval()
+
+    stop = {tokenizer.eos_id} | set(stop_ids or ())
 
     logits, past_keys, past_values = model(prompt_ids)
 
@@ -56,11 +60,14 @@ def generate(
             repetition_penalty
         )
 
+        if logits_processor is not None:
+            step_logits = logits_processor(generated, step_logits)
+
         token = apply_sampling(step_logits, temperature, top_k, top_p, min_p)
 
         token_id = token.item()
 
-        if token_id == tokenizer.eos_id:
+        if token_id in stop:
             break
 
         generated.append(token_id)
@@ -94,11 +101,15 @@ def generate_stream(
     top_k=50,
     top_p=0.9,
     min_p=None,
-    repetition_penalty=1.2
+    repetition_penalty=1.2,
+    stop_ids=None,
+    logits_processor=None
 ):
     device = prompt_ids.device
 
     model.eval()
+
+    stop = {tokenizer.eos_id, tokenizer.assistant_end_id} | set(stop_ids or ())
 
     logits, past_keys, past_values = model(prompt_ids)
 
@@ -114,11 +125,14 @@ def generate_stream(
 
         step_logits = apply_repetition_penalty(step_logits, generated, repetition_penalty)
 
+        if logits_processor is not None:
+            step_logits = logits_processor(generated.tolist()[0], step_logits)
+
         token = apply_sampling(step_logits, temperature, top_k, top_p, min_p)
 
         token_id = token.item()
 
-        if token_id in (tokenizer.eos_id, tokenizer.assistant_end_id):
+        if token_id in stop:
             break
 
         yield token_id
@@ -299,12 +313,15 @@ def speculative_generate(
     top_k=50,
     top_p=0.9,
     min_p=None,
-    repetition_penalty=1.2
+    repetition_penalty=1.2,
+    stop_ids=None
 ):
     device = prompt_ids.device
 
     model.eval()
     draft_model.eval()
+
+    stop_set = {tokenizer.eos_id} | set(stop_ids or ())
 
     if model.window_size is not None:
         budget = model.sink_tokens + model.window_size
@@ -412,7 +429,7 @@ def speculative_generate(
             next_token = correction
 
         for tid in new_tokens:
-            if tid == tokenizer.eos_id or len(generated) >= max_new_tokens:
+            if tid in stop_set or len(generated) >= max_new_tokens:
                 stop = True
                 break
             generated.append(tid)
@@ -425,7 +442,7 @@ def speculative_generate(
             stop = True
         else:
             tok_id = next_token.item()
-            if tok_id == tokenizer.eos_id:
+            if tok_id in stop_set:
                 stop = True
             else:
                 generated.append(tok_id)
@@ -465,7 +482,8 @@ def speculative_predict(
     top_k=50,
     top_p=0.9,
     min_p=None,
-    repetition_penalty=1.2
+    repetition_penalty=1.2,
+    stop_ids=None
 ):
     prompt = build_prompt(tokenizer, text, device)
 
@@ -480,7 +498,8 @@ def speculative_predict(
         top_k=top_k,
         top_p=top_p,
         min_p=min_p,
-        repetition_penalty=repetition_penalty
+        repetition_penalty=repetition_penalty,
+        stop_ids=stop_ids
     )
 
     return tokenizer.decode(ids)

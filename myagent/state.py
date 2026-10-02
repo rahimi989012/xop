@@ -14,6 +14,7 @@ class TaskState:
     tests_run: list = field(default_factory=list)
     errors: list = field(default_factory=list)
     observations: list = field(default_factory=list)
+    todos: list = field(default_factory=list)
     review_log: list = field(default_factory=list)
     status: str = "in_progress"
     final_answer: str = ""

@@ -1,6 +1,10 @@
 import json
+import re
 from dataclasses import asdict
 from pathlib import Path
+
+HEADING = re.compile(r"^#{1,6}\s+(.*)$")
+BACKTICKED = re.compile(r"`([^`]+)`")
 
 
 class ProjectMemory:
@@ -12,6 +16,27 @@ class ProjectMemory:
 
     def read(self):
         return self.path.read_text() if self.path.exists() else ""
+
+    def section(self, keyword):
+        lines = self.read().splitlines()
+        collected = []
+        inside = False
+        for line in lines:
+            match = HEADING.match(line)
+            if match:
+                inside = keyword.lower() in match.group(1).lower()
+                continue
+            if inside:
+                collected.append(line)
+        return "\n".join(collected).strip()
+
+    def test_commands(self):
+        commands = []
+        for candidate in BACKTICKED.findall(self.section("test")):
+            candidate = candidate.strip()
+            if " " in candidate and "*" not in candidate and candidate not in commands:
+                commands.append(candidate)
+        return commands
 
 
 class TaskMemory:
