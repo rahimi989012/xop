@@ -1,0 +1,131 @@
+import ast
+import math
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+
+class CodeGraphRetriever:
+    def __init__(self, workspace_path="."):
+        self.workspace = Path(workspace_path).resolve()
+        self.docs = []
+        self.doc_tokens = []
+        self.doc_freqs = Counter()
+        self.avg_dl = 0.0
+        self.symbols = {}
+        self.call_graph = defaultdict(set)
+        self.k1 = 1.5
+        self.b = 0.75
+        self.index()
+
+    def _tokenize(self, text):
+        return [t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text) if len(t) > 1]
+
+    def _extract_graph(self, path, text):
+        rel = str(path.relative_to(self.workspace))
+        if not rel.endswith(".py"):
+            return
+        try:
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self.symbols[node.name] = {"path": rel, "line": node.lineno}
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                            self.call_graph[node.name].add(sub.func.id)
+                elif isinstance(node, ast.ClassDef):
+                    self.symbols[node.name] = {"path": rel, "line": node.lineno}
+        except Exception:
+            pass
+
+    def index(self):
+        self.docs = []
+        self.doc_tokens = []
+        self.doc_freqs = Counter()
+        self.symbols = {}
+        self.call_graph = defaultdict(set)
+
+        ignored = {".git", ".venv", "__pycache__", ".ruff_cache", "node_modules"}
+        total_len = 0
+        for f in sorted(self.workspace.rglob("*")):
+            if not f.is_file() or any(part in ignored for part in f.parts):
+                continue
+            if f.suffix not in {".py", ".sh", ".ps1", ".cs", ".java", ".md", ".json", ".yml", ".yaml"}:
+                continue
+            try:
+                text = f.read_text(errors="replace")
+                tokens = self._tokenize(text)
+                if not tokens:
+                    continue
+                rel = str(f.relative_to(self.workspace))
+                self.docs.append({"path": rel, "text": text})
+                self.doc_tokens.append(tokens)
+                total_len += len(tokens)
+                for t in set(tokens):
+                    self.doc_freqs[t] += 1
+                self._extract_graph(f, text)
+            except Exception:
+                continue
+
+        num_docs = len(self.docs)
+        self.avg_dl = (total_len / float(num_docs)) if num_docs > 0 else 1.0
+
+    def _dense_sim(self, q_tokens, doc_toks):
+        q_cnt = Counter(q_tokens)
+        d_cnt = Counter(doc_toks)
+        common = set(q_cnt.keys()) & set(d_cnt.keys())
+        if not common:
+            return 0.0
+        dot = sum(q_cnt[k] * d_cnt[k] for k in common)
+        norm_q = math.sqrt(sum(v * v for v in q_cnt.values()))
+        norm_d = math.sqrt(sum(v * v for v in d_cnt.values()))
+        if norm_q == 0 or norm_d == 0:
+            return 0.0
+        return dot / (norm_q * norm_d)
+
+    def query(self, query_text, top_k=5):
+        if not self.docs:
+            return []
+        q_tokens = self._tokenize(query_text)
+        if not q_tokens:
+            return []
+
+        n = len(self.docs)
+        scores = []
+        for i, doc in enumerate(self.docs):
+            tokens = self.doc_tokens[i]
+            dl = len(tokens)
+            bm25 = 0.0
+            doc_cnt = Counter(tokens)
+            for qt in q_tokens:
+                if qt in doc_cnt:
+                    df = self.doc_freqs.get(qt, 0)
+                    idf = math.log((n - df + 0.5) / (df + 0.5) + 1.0)
+                    tf = doc_cnt[qt]
+                    denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / self.avg_dl))
+                    bm25 += idf * ((tf * (self.k1 + 1.0)) / denom)
+
+            dense = self._dense_sim(q_tokens, tokens)
+            total_score = bm25 + 2.0 * dense
+            if total_score > 0:
+                scores.append((total_score, doc))
+
+        scores.sort(key=lambda x: x[0], reverse=True)
+        results = []
+        for sc, doc in scores[:top_k]:
+            matched_symbols = []
+            for qt in q_tokens:
+                if qt in self.symbols and self.symbols[qt]["path"] == doc["path"]:
+                    matched_symbols.append({
+                        "symbol": qt,
+                        "line": self.symbols[qt]["line"],
+                        "calls": list(self.call_graph.get(qt, [])),
+                    })
+            results.append({
+                "path": doc["path"],
+                "score": round(sc, 4),
+                "symbols": matched_symbols,
+                "preview": doc["text"][:300].strip(),
+            })
+        return results
+

@@ -103,3 +103,75 @@ class AgentOrchestrator:
         if state.status == "done":
             state.status = "review_not_approved"
         return state
+
+
+class MctsNode:
+    def __init__(self, plan_variation="", parent=None):
+        self.plan_variation = plan_variation
+        self.parent = parent
+        self.children = []
+        self.visits = 0
+        self.value = 0.0
+        self.state = None
+
+    def ucb(self, c=1.414):
+        import math
+        if self.visits == 0:
+            return float("inf")
+        parent_visits = self.parent.visits if self.parent else self.visits
+        return (self.value / self.visits) + c * math.sqrt(math.log(parent_visits + 1) / self.visits)
+
+
+class MctsAgentOrchestrator:
+    def __init__(self, workspace, model, max_simulations=3, branch_factor=2, **agent_kwargs):
+        self.workspace = Path(workspace)
+        self.model = model
+        self.max_simulations = max_simulations
+        self.branch_factor = branch_factor
+        self.agent_kwargs = agent_kwargs
+
+    def run(self, task):
+        root = MctsNode(plan_variation="primary")
+        best_state = None
+        best_val = -float("inf")
+
+        for sim in range(self.max_simulations):
+            node = root
+            while node.children:
+                node = max(node.children, key=lambda ch: ch.ucb())
+
+            if node.visits > 0 and len(node.children) < self.branch_factor:
+                for b in range(self.branch_factor):
+                    child = MctsNode(plan_variation=f"branch_{sim}_{b}", parent=node)
+                    node.children.append(child)
+                node = node.children[0]
+
+            task_with_plan = task
+            if node.plan_variation != "primary":
+                task_with_plan = f"{task}\n\nExecution strategy: {node.plan_variation}"
+
+            agent = CodingAgent(workspace=self.workspace, model=self.model, **self.agent_kwargs)
+            state = agent.run(task_with_plan)
+            node.state = state
+
+            reward = 0.0
+            if state.status == "done":
+                reward = 1.0
+            elif state.completed_steps:
+                reward = 0.5 * (len(state.completed_steps) / max(1, len(state.completed_steps) + len(state.failed_steps)))
+
+            curr = node
+            while curr is not None:
+                curr.visits += 1
+                curr.value += reward
+                curr = curr.parent
+
+            if reward > best_val or best_state is None:
+                best_val = reward
+                best_state = state
+
+            if best_val >= 1.0:
+                break
+
+        return best_state
+

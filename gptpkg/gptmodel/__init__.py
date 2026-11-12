@@ -24,6 +24,13 @@ from .dpo import (
     train_dpo,
 )
 from .expert_offload import ExpertOffloader, moe_param_ids, offload_experts
+from .fp8 import (
+    FP8Linear,
+    fp8_quantization_error,
+    load_fp8_model,
+    quantize_model_fp8,
+    save_fp8_model,
+)
 from .generation import (
     Beam,
     beam_search,
@@ -38,16 +45,27 @@ from .generation import (
     speculative_generate,
     speculative_predict,
 )
+from .grpo import (
+    GRPOTrainer,
+    compute_group_advantages,
+    grpo_loss,
+    rule_based_json_reward,
+    rule_based_syntax_reward,
+)
+from .medusa import MedusaHead, MedusaModel, medusa_generate
+from .batching import ContinuousBatchEngine, SequenceState
 from .model import (
     GPT,
     GPTBlock,
+    Mamba2Block,
+    MultiHeadLatentAttention,
     MultiHeadSelfAttention,
     RotaryEmbedding,
     SwiGLU,
     build_model,
     initialize_weights,
 )
-from .moe import MoEFeedForward
+from .moe import DeepSeekMoE, MoEFeedForward
 from .nvme import (
     NvmeTieredOffloader,
     export_model_to_nvme,

@@ -110,6 +110,8 @@ class LocalGPTProvider(LLMProvider):
         self.num_draft_tokens = num_draft_tokens
         self.chat_format = chat_format
         self.logits_processor = logits_processor
+        self._grammar_schema = None
+        self._grammar_tokenizer_key = None
         self.stop_ids = (
             [self.tokenizer.assistant_end_id] if stop_on_assistant_end else None
         )
@@ -132,6 +134,19 @@ class LocalGPTProvider(LLMProvider):
     @property
     def context_tokens(self):
         return getattr(self.model, "max_length", None)
+
+    def install_grammar(self, schema):
+        from .grammar import GrammarMask, grammar_processor
+
+        self._grammar_schema = schema
+        if schema is None:
+            self.logits_processor = None
+            return
+        key = repr(schema)
+        if getattr(self, "_grammar_key", None) != key:
+            self._grammar_mask = GrammarMask(schema, self.tokenizer)
+            self._grammar_key = key
+        self.logits_processor = grammar_processor(self._grammar_mask)
 
     def _predict(self, prompt):
         from gptmodel.generation import predict, speculative_predict

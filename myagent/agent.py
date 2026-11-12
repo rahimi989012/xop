@@ -62,6 +62,7 @@ class CodingAgent:
         approval=None, sandbox=None, verify_command=None, max_verify_retries=2,
         renderer=None, log_path=None, system_prompt=SYSTEM_PROMPT,
         require_read_before_write=False, parallel_tools=True,
+        constrain_decisions=False,
     ):
         self.workspace = Path(workspace).resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -84,6 +85,7 @@ class CodingAgent:
         self.renderer = renderer or self._fitted_renderer()
         self.system_prompt = system_prompt
         self.parallel_tools = parallel_tools
+        self.constrain_decisions = constrain_decisions
         self.logger = RunLogger(log_path) if log_path else None
         self._static_cache = {}
 
@@ -139,6 +141,16 @@ class CodingAgent:
         lines = "\n".join(f"  {t['status']}: {t['step']}" for t in self.todos)
         return f"\nCurrent checklist:\n{lines}\n"
 
+    def _constrain(self):
+        if not self.constrain_decisions:
+            return
+        install = getattr(self.model, "install_grammar", None)
+        if install is None:
+            return
+        from .grammar import decision_schema
+
+        install(decision_schema(self.tools.names()))
+
     def _decide(self, task, plan, state):
         prompt = DECIDE_PROMPT.format(
             static=self._static_context(task),
@@ -148,11 +160,21 @@ class CodingAgent:
             todos=self._todo_block(),
             history=self.renderer.render(state.observations),
         )
+        self._constrain()
         raw = self.model.generate(prompt)
+        think_trace = None
+        if "<think>" in raw and "</think>" in raw:
+            think_trace = raw.split("<think>")[1].split("</think>")[0].strip()
+            raw = raw.split("</think>")[1].strip()
         try:
-            return extract_action(raw)
+            act = extract_action(raw)
+            if think_trace and isinstance(act, dict):
+                act["_think_trace"] = think_trace
+            return act
         except ValueError as e:
             raw2 = self.model.generate(prompt + REPAIR_SUFFIX.format(error=e))
+            if "<think>" in raw2 and "</think>" in raw2:
+                raw2 = raw2.split("</think>")[1].strip()
             return extract_action(raw2)
 
     def _is_looping(self, state):
@@ -253,6 +275,9 @@ class CodingAgent:
                 yield {"type": "error", "error": str(e)}
                 break
 
+            if action.get("_think_trace"):
+                yield {"type": "thinking_trace", "trace": action["_think_trace"]}
+
             if action.get("type") == "final":
                 answer = action.get("content", "")
                 verify = self._verify()
@@ -262,10 +287,21 @@ class CodingAgent:
                         self.logger.event(state, "verify", {"ok": verify["ok"], "command": verify["command"]})
                     if not verify["ok"]:
                         verify_failures += 1
+                        corr_prompt = f"Verification failed with: {verify['result']}. Think inside <think>...</think> on what went wrong and how to fix it."
+                        corr_raw = self.model.generate(corr_prompt)
+                        corr_trace = corr_raw
+                        if "<think>" in corr_raw and "</think>" in corr_raw:
+                            corr_trace = corr_raw.split("<think>")[1].split("</think>")[0].strip()
+                        yield {"type": "self_correction", "trace": corr_trace}
                         state.observations.append({
                             "tool": "verify",
                             "arguments": {"command": verify["command"]},
                             "result": verify["result"],
+                        })
+                        state.observations.append({
+                            "tool": "self_correction",
+                            "arguments": {"thought": corr_trace},
+                            "result": "correction analyzed",
                         })
                         if verify_failures > self.max_verify_retries:
                             state.status = "verification_failed"

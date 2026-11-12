@@ -277,11 +277,45 @@ def test_local_provider_nvme_on_gpu():
     )
 
 
+def test_local_provider_grammar_mask_keeps_output_parseable():
+    import json
+
+    from myagent.grammar import decision_schema
+    from myagent.jsonconstrain import JsonPrefixMachine
+
+    tok = _train_tokenizer()
+    _save_model(tok.vocab_size, tok.pad_id, f"{TMPDIR}/model.pt")
+
+    provider = LocalGPTProvider(
+        f"{TMPDIR}/model.pt",
+        tokenizer_model_path=f"{TMPDIR}/sp.model",
+        max_new_tokens=32,
+        temperature=0.0,
+        use_prefix_cache=False,
+    )
+
+    schema = decision_schema(["read_file", "write_file"])
+    provider.install_grammar(schema)
+    machine = JsonPrefixMachine(schema)
+
+    out = provider.generate("x")
+    assert out, "the mask left the model with nothing to say"
+    assert machine.accepts(out.encode()), f"masked output left the grammar: {out!r}"
+
+    state = machine.feed(machine.initial(), out.encode())
+    if machine.complete(state):
+        doc = json.loads(out)
+        assert doc["type"] in ("tool", "tools", "final"), doc
+        if doc["type"] == "tool":
+            assert doc["tool"] in ("read_file", "write_file"), doc
+
+
 if __name__ == "__main__":
     test_local_provider_generate_and_chat()
     test_local_provider_speculative_path()
     test_local_provider_prefix_cache_is_transparent()
     test_local_provider_quantized_checkpoint()
+    test_local_provider_grammar_mask_keeps_output_parseable()
     test_local_provider_offload_on_gpu()
     test_local_provider_expert_offload_on_gpu()
     test_local_provider_nvme_on_gpu()

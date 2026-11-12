@@ -14,7 +14,21 @@ IGNORED_DIRS = {
 }
 
 MAX_SEARCH_BYTES = 2_000_000
-POSIX_SHELL = shutil.which("bash") or shutil.which("sh")
+
+
+def _find_posix_shell():
+    for name in ["bash", "sh"]:
+        p = shutil.which(name)
+        if p and "WindowsApps" not in p:
+            return p
+    import os
+    for candidate in [r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe"]:
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+POSIX_SHELL = _find_posix_shell()
 
 
 def is_ignored(relative_parts):
@@ -492,6 +506,135 @@ class GitTool(Tool):
         return {"stdout": proc.stdout, "stderr": proc.stderr, "exit_code": proc.returncode}
 
 
+class LspTool(Tool):
+    name = "lsp"
+    description = "Code intelligence via Language Server Protocol (definition/references/symbols/hover/diagnostics)"
+    read_only = True
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["definition", "references", "symbols", "hover", "diagnostics"]},
+            "path": {"type": "string"},
+            "line": {"type": "integer"},
+            "character": {"type": "integer"},
+        },
+        "required": ["action", "path"],
+    }
+
+    def __init__(self, workspace, lsp_client=None):
+        self.workspace = workspace
+        if lsp_client is None:
+            from .lsp import LspClient
+            self.lsp = LspClient(root_path=str(workspace))
+            self.lsp.initialize()
+        else:
+            self.lsp = lsp_client
+
+    def execute(self, action, path, line=0, character=0):
+        p = safe_path(self.workspace, path)
+        if action == "definition":
+            return self.lsp.definition(str(p), line, character)
+        elif action == "references":
+            return self.lsp.references(str(p), line, character)
+        elif action == "symbols":
+            return self.lsp.document_symbols(str(p))
+        elif action == "hover":
+            return self.lsp.hover(str(p), line, character)
+        elif action == "diagnostics":
+            return self.lsp.diagnostics(str(p))
+        return {"status": "error", "error": f"unknown action {action}"}
+
+
+class AstRefactorTool(Tool):
+    name = "ast_refactor"
+    description = "Structural AST refactoring and syntax checking (find_function/replace_function/rename_identifier/structural_replace/validate)"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["find_function", "replace_function", "rename_identifier", "structural_replace", "validate"]},
+            "path": {"type": "string"},
+            "name": {"type": "string"},
+            "new_code": {"type": "string"},
+            "new_name": {"type": "string"},
+            "start_pattern": {"type": "string"},
+        },
+        "required": ["action", "path"],
+    }
+
+    def __init__(self, workspace, file_tracker=None):
+        self.workspace = workspace
+        self.file_tracker = file_tracker
+
+    def execute(self, action, path, name=None, new_code=None, new_name=None, start_pattern=None):
+        from .ast_tools import AstManager
+        p = safe_path(self.workspace, path)
+        if not p.exists():
+            raise ValueError(f"file not found: {path}")
+
+        text = p.read_text(errors="replace")
+        if action == "find_function":
+            fn = AstManager.find_function(text, name or "")
+            if fn is None:
+                return {"status": "not_found", "name": name}
+            return {"status": "found", "code": fn}
+        elif action == "replace_function":
+            if self.file_tracker is not None:
+                self.file_tracker.check_write(p)
+            new_text = AstManager.replace_function(text, name or "", new_code or "")
+            p.write_text(new_text)
+            if self.file_tracker is not None:
+                self.file_tracker.record_write(p)
+            return {"status": "replaced", "path": path, "function": name}
+        elif action == "rename_identifier":
+            if self.file_tracker is not None:
+                self.file_tracker.check_write(p)
+            new_text = AstManager.rename_identifier(text, name or "", new_name or "")
+            p.write_text(new_text)
+            if self.file_tracker is not None:
+                self.file_tracker.record_write(p)
+            return {"status": "renamed", "path": path, "old": name, "new": new_name}
+        elif action == "structural_replace":
+            if self.file_tracker is not None:
+                self.file_tracker.check_write(p)
+            new_text = AstManager.structural_block_replace(text, start_pattern or "", new_code or "")
+            p.write_text(new_text)
+            if self.file_tracker is not None:
+                self.file_tracker.record_write(p)
+            return {"status": "replaced_block", "path": path}
+        elif action == "validate":
+            ok, err = AstManager.validate_python(text)
+            return {"status": "valid" if ok else "invalid", "error": err}
+        return {"status": "error", "error": f"unknown action {action}"}
+
+
+class CodeIndexTool(Tool):
+    name = "search_code_graph"
+    description = "Hybrid BM25 + dense AST code search and call-graph connection lookup"
+    read_only = True
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "top_k": {"type": "integer"},
+        },
+        "required": ["query"],
+    }
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self._retriever = None
+
+    def _get_retriever(self):
+        from .retrieval import CodeGraphRetriever
+        if self._retriever is None:
+            self._retriever = CodeGraphRetriever(self.workspace)
+        return self._retriever
+
+    def execute(self, query, top_k=5):
+        retriever = self._get_retriever()
+        return retriever.query(query, top_k=top_k)
+
+
 def default_tools(workspace, sandbox=None, approval=None, file_tracker=None, todos=None):
     registry = ToolRegistry()
     for cls in [ReadFileTool, WriteFileTool, EditFileTool, MultiEditTool]:
@@ -501,6 +644,9 @@ def default_tools(workspace, sandbox=None, approval=None, file_tracker=None, tod
     registry.register(TerminalTool(workspace, sandbox=sandbox, approval=approval))
     registry.register(PythonTool(workspace, sandbox=sandbox, approval=approval))
     registry.register(GitTool(workspace, approval=approval))
+    registry.register(LspTool(workspace))
+    registry.register(AstRefactorTool(workspace, file_tracker=file_tracker))
+    registry.register(CodeIndexTool(workspace))
     if todos is not None:
         registry.register(TodoTool(todos))
     return registry
