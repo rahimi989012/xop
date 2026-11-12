@@ -17,4 +17,5 @@ checkpoints/
 *.pt
 *.bin
 *.log.jsonl
+data/
 smoke_test_run/
