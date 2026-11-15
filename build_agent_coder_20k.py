@@ -121,6 +121,69 @@ def generate_agent_synthetic(target_count=4000):
     return augmented
 
 
+def load_base_data(out_dir="data"):
+    out_path = Path(out_dir)
+    train_file = out_path / "train_20k.jsonl"
+    val_file = out_path / "val_20k.jsonl"
+    magicoder = []
+    glaive = []
+    if train_file.exists() and val_file.exists():
+        for p in (train_file, val_file):
+            with open(p, "r", encoding="utf-8") as f:
+                for line in f:
+                    row = json.loads(line)
+                    msgs = row.get("messages", [])
+                    content = json.dumps(msgs)
+                    if "<think>" in content:
+                        continue
+                    if "FUNCTION RESPONSE" in content or any("function" in m.get("content", "").lower() for m in msgs if m.get("role") == "system"):
+                        glaive.append(row)
+                    else:
+                        magicoder.append(row)
+    if len(magicoder) < 10000:
+        magicoder = fetch_magicoder(10000)
+    if len(glaive) < 6000:
+        glaive = fetch_glaive(6000)
+    return magicoder[:10000], glaive[:6000]
+
+
+def build_dataset_25k(out_dir="data"):
+    out_path = Path(out_dir)
+    out_path.mkdir(exist_ok=True)
+
+    magicoder, glaive = load_base_data(out_dir)
+    synthetic = generate_agent_synthetic(9000)
+
+    all_data = magicoder + glaive + synthetic
+    random.seed(42)
+    random.shuffle(all_data)
+
+    print(f"Total dataset size: {len(all_data)} samples.")
+    train_split = all_data[:23500]
+    val_split = all_data[23500:]
+
+    train_file = out_path / "train_25k.jsonl"
+    val_file = out_path / "val_25k.jsonl"
+    corpus_file = out_path / "corpus_25k.txt"
+
+    with open(train_file, "w", encoding="utf-8") as f:
+        for item in train_split:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    with open(val_file, "w", encoding="utf-8") as f:
+        for item in val_split:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    with open(corpus_file, "w", encoding="utf-8") as f:
+        for item in train_split[:3000]:
+            for m in item["messages"]:
+                f.write(m.get("content", "") + "\n")
+
+    print(f"Saved: {train_file} ({len(train_split)} rows)")
+    print(f"Saved: {val_file} ({len(val_split)} rows)")
+    print(f"Saved: {corpus_file}")
+
+
 def build_dataset(out_dir="data"):
     out_path = Path(out_dir)
     out_path.mkdir(exist_ok=True)
@@ -156,8 +219,11 @@ def build_dataset(out_dir="data"):
 
     print(f"Saved: {train_file} ({len(train_split)} rows)")
     print(f"Saved: {val_file} ({len(val_split)} rows)")
-    print(f"Saved: {corpus_file} (for BPE tokenizer training)")
+    print(f"Saved: {corpus_file}")
 
 
 if __name__ == "__main__":
-    build_dataset()
+    if len(sys.argv) > 1 and sys.argv[1] == "20k":
+        build_dataset()
+    else:
+        build_dataset_25k()

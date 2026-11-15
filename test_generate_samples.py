@@ -9,9 +9,10 @@ from gptmodel.tokenizer import Tokenizer
 
 
 def test_model():
+    from pathlib import Path
     tok_path = "data/tokenizer_20k.model"
-    ckpt_path = "checkpoints/agent_coder_20k_best.pt"
-    cfg_path = "checkpoints/agent_coder_20k_config.json"
+    ckpt_path = "checkpoints/agent_coder_25k_best.pt" if Path("checkpoints/agent_coder_25k_best.pt").exists() else "checkpoints/agent_coder_20k_best.pt"
+    cfg_path = "checkpoints/agent_coder_25k_config.json" if Path("checkpoints/agent_coder_25k_config.json").exists() else "checkpoints/agent_coder_20k_config.json"
 
     tokenizer = Tokenizer.load(tok_path)
 

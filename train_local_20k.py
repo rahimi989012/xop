@@ -65,8 +65,9 @@ def run_training():
     checkpoint_dir.mkdir(exist_ok=True)
 
     tok_path = "data/tokenizer_20k.model"
-    train_path = "data/train_20k.jsonl"
-    val_path = "data/val_20k.jsonl"
+    dataset_name = "25k" if Path("data/train_25k.jsonl").exists() else "20k"
+    train_path = f"data/train_{dataset_name}.jsonl"
+    val_path = f"data/val_{dataset_name}.jsonl"
 
     tokenizer = Tokenizer.load(tok_path)
     print(f"Loaded tokenizer with vocab size {tokenizer.vocab_size}", flush=True)
@@ -112,7 +113,7 @@ def run_training():
         "max_length": max_seq_len,
     }
 
-    with open(checkpoint_dir / "agent_coder_20k_config.json", "w", encoding="utf-8") as f:
+    with open(checkpoint_dir / f"agent_coder_{dataset_name}_config.json", "w", encoding="utf-8") as f:
         json.dump(model_config, f, indent=2)
 
     model = build_model(**model_config, device=device)
@@ -135,7 +136,7 @@ def run_training():
     scaler = torch.amp.GradScaler(device="cuda", enabled=False)
 
     best_val_loss = float("inf")
-    best_model_path = str(checkpoint_dir / "agent_coder_20k_best.pt")
+    best_model_path = str(checkpoint_dir / f"agent_coder_{dataset_name}_best.pt")
 
     print(f"Starting training: {num_epochs} epoch, {total_batches} batches, effective batch size {batch_size * accumulation_steps}", flush=True)
 
