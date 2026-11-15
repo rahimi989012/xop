@@ -47,6 +47,63 @@ def rule_based_json_reward(completion_text):
     return 0.0
 
 
+class ProcessRewardModel(torch.nn.Module):
+    def __init__(self, embed_size):
+        super().__init__()
+        self.norm = torch.nn.RMSNorm(embed_size)
+        self.head = torch.nn.Sequential(
+            torch.nn.Linear(embed_size, max(32, embed_size // 2)),
+            torch.nn.GELU(),
+            torch.nn.Linear(max(32, embed_size // 2), 1),
+            torch.nn.Sigmoid(),
+        )
+
+    def forward(self, x):
+        return self.head(self.norm(x))
+
+
+def rule_based_prm_step_reward(step_text, context=""):
+    s = step_text.strip()
+    if not s or len(s) < 5:
+        return 0.0
+
+    score = 0.5
+    keywords = ["inspect", "check", "verify", "test", "fix", "because", "logic", "error", "return", "import"]
+    lower = s.lower()
+    for kw in keywords:
+        if kw in lower:
+            score += 0.05
+
+    if "```" in s:
+        try:
+            lines = s.splitlines()
+            for i, l in enumerate(lines):
+                if l.startswith("```"):
+                    end = len(lines)
+                    for j in range(i + 1, len(lines)):
+                        if lines[j].startswith("```"):
+                            end = j
+                            break
+                    code = "\n".join(lines[i + 1:end])
+                    ast.parse(code)
+                    score += 0.2
+                    break
+        except Exception:
+            score -= 0.2
+
+    return min(1.0, max(0.0, score))
+
+
+def prm_think_reward(think_content):
+    if not think_content or not think_content.strip():
+        return 0.0
+    steps = [p.strip() for p in think_content.split("\n\n") if p.strip()]
+    if not steps:
+        return 0.0
+    scores = [rule_based_prm_step_reward(st) for st in steps]
+    return sum(scores) / len(scores)
+
+
 def compute_group_advantages(rewards, eps=1e-6):
     r = torch.tensor(rewards, dtype=torch.float32)
     mean = r.mean()

@@ -20,7 +20,7 @@ def _ensure_gptpkg_on_path():
 class LocalGPTProvider(LLMProvider):
     def __init__(
         self,
-        checkpoint_path,
+        checkpoint_path=None,
         tokenizer_model_path=None,
         draft_checkpoint_path=None,
         device=None,
@@ -41,6 +41,8 @@ class LocalGPTProvider(LLMProvider):
         chat_format=True,
         stop_on_assistant_end=True,
         logits_processor=None,
+        model=None,
+        tokenizer=None,
     ):
         _ensure_gptpkg_on_path()
 
@@ -50,21 +52,25 @@ class LocalGPTProvider(LLMProvider):
 
         self.device = device or get_device()
 
-        if tokenizer_model_path is None:
-            tokenizer_model_path = Path(checkpoint_path).parent / "sp.model"
-
-        self.tokenizer = Tokenizer.load(str(tokenizer_model_path))
-
-        load_device = "cpu" if (offload or nvme_dir) else self.device
-
-        if quantized:
-            from gptmodel.quantize import load_quantized_model
-
-            self.model = load_quantized_model(str(checkpoint_path), load_device)
-        elif str(checkpoint_path).endswith(".safetensors"):
-            self.model = load_gpt_model_safetensors(str(checkpoint_path), load_device)
+        if model is not None:
+            self.model = model.to(self.device)
+            self.tokenizer = tokenizer
         else:
-            self.model = load_gpt_model(str(checkpoint_path), load_device)
+            if tokenizer_model_path is None:
+                tokenizer_model_path = Path(checkpoint_path).parent / "sp.model"
+
+            self.tokenizer = Tokenizer.load(str(tokenizer_model_path))
+
+            load_device = "cpu" if (offload or nvme_dir) else self.device
+
+            if quantized:
+                from gptmodel.quantize import load_quantized_model
+
+                self.model = load_quantized_model(str(checkpoint_path), load_device)
+            elif str(checkpoint_path).endswith(".safetensors"):
+                self.model = load_gpt_model_safetensors(str(checkpoint_path), load_device)
+            else:
+                self.model = load_gpt_model(str(checkpoint_path), load_device)
 
         self.draft_model = None
         if draft_checkpoint_path:
@@ -148,6 +154,11 @@ class LocalGPTProvider(LLMProvider):
             self._grammar_key = key
         self.logits_processor = grammar_processor(self._grammar_mask)
 
+    def install_xgrammar(self, valid_tools=None):
+        from gptmodel.xgrammar import GrammarLogitsProcessor, ToolCallGrammar
+        grammar = ToolCallGrammar(valid_tools=valid_tools)
+        self.logits_processor = GrammarLogitsProcessor(self.tokenizer, grammar=grammar)
+
     def _predict(self, prompt):
         from gptmodel.generation import predict, speculative_predict
 
@@ -156,6 +167,12 @@ class LocalGPTProvider(LLMProvider):
             stop_ids=self.stop_ids,
             **self.sampling_kwargs,
         )
+
+        if getattr(self.model, "num_mtp_depth", 0) > 0 and self.draft_model is None:
+            from gptmodel.generation import build_prompt, generate_mtp_speculative
+            prompt_ids = build_prompt(self.tokenizer, prompt, self.device)
+            gen = generate_mtp_speculative(self.model, self.tokenizer, prompt_ids, **kwargs)
+            return self.tokenizer.decode(gen)
 
         if self.draft_model is not None:
             return speculative_predict(

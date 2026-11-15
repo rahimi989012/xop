@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .bitnet import BitLinear, quantize_model_bitnet
 from .model import GPT
 
 

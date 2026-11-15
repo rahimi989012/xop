@@ -100,6 +100,8 @@ class MultiHeadSelfAttention(nn.Module):
         qk_clip=None,
         attn_logit_softcapping=None,
         use_flashinfer=False,
+        duo_heads_mask=None,
+        duo_window_size=None,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -111,6 +113,8 @@ class MultiHeadSelfAttention(nn.Module):
         self.qk_clip = qk_clip
         self.attn_logit_softcapping = attn_logit_softcapping
         self.use_flashinfer = use_flashinfer
+        self.duo_heads_mask = duo_heads_mask
+        self.duo_window_size = duo_window_size
 
         assert self.head_dim * heads == embed_size
         assert self.heads % self.kv_heads == 0
@@ -158,7 +162,19 @@ class MultiHeadSelfAttention(nn.Module):
                     k = torch.cat([k[:, :, :self.sink_tokens], k[:, :, -self.window_size:]], dim=2)
                     v = torch.cat([v[:, :, :self.sink_tokens], v[:, :, -self.window_size:]], dim=2)
 
-        if past_key is not None and seq_len > 1 and mask is None:
+        if self.duo_heads_mask is not None and self.duo_window_size is not None and past_key is not None and seq_len > 1 and mask is None:
+            total_len = past_len + seq_len
+            kv_len = k.size(2)
+            col_positions = torch.arange(kv_len, device=x.device)
+            row_positions = past_len + torch.arange(seq_len, device=x.device)
+            allowed_retrieval = col_positions.unsqueeze(0) <= row_positions.unsqueeze(1)
+            within_w = col_positions.unsqueeze(0) > (row_positions.unsqueeze(1) - self.duo_window_size)
+            is_s = col_positions < self.sink_tokens
+            allowed_stream = allowed_retrieval & (within_w | is_s)
+            head_flags = torch.tensor(self.duo_heads_mask, device=x.device, dtype=torch.bool).view(1, -1, 1, 1)
+            mask = torch.where(head_flags, allowed_retrieval.view(1, 1, seq_len, kv_len), allowed_stream.view(1, 1, seq_len, kv_len))
+            mask = mask.expand(N, self.heads, seq_len, kv_len)
+        elif past_key is not None and seq_len > 1 and mask is None:
             total_len = past_len + seq_len
             kv_len = k.size(2)
             if kv_len == total_len:
@@ -387,6 +403,28 @@ class Mamba2Block(nn.Module):
         return out, new_conv_state, h
 
 
+class MTPBlock(nn.Module):
+    def __init__(self, embed_size, heads, kv_heads=None, dropout=0.0):
+        super().__init__()
+        self.norm = nn.RMSNorm(embed_size)
+        self.proj = nn.Linear(embed_size * 2, embed_size, bias=False)
+        self.attn = MultiHeadSelfAttention(embed_size, heads, kv_heads=kv_heads)
+        self.norm2 = nn.RMSNorm(embed_size)
+        self.ffn = SwiGLU(embed_size, int(8 * embed_size / 3))
+        self.out_norm = nn.RMSNorm(embed_size)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, h, tok_emb, mask=None, is_causal=True):
+        combined = torch.cat([h, tok_emb], dim=-1)
+        x = self.proj(combined)
+        normed = self.norm(x)
+        attn_out, _, _ = self.attn(normed, mask=mask, is_causal=is_causal)
+        x = x + self.dropout(attn_out)
+        ffn_out = self.ffn(self.norm2(x))
+        x = x + self.dropout(ffn_out)
+        return self.out_norm(x)
+
+
 class GPTBlock(nn.Module):
     def __init__(
         self,
@@ -409,6 +447,8 @@ class GPTBlock(nn.Module):
         num_shared_experts=1,
         num_routed_experts=8,
         bias_update=False,
+        duo_heads_mask=None,
+        duo_window_size=None,
     ):
         super().__init__()
         self.layer_type = layer_type
@@ -435,6 +475,8 @@ class GPTBlock(nn.Module):
                 qk_clip=qk_clip,
                 attn_logit_softcapping=attn_logit_softcapping,
                 use_flashinfer=use_flashinfer,
+                duo_heads_mask=duo_heads_mask,
+                duo_window_size=duo_window_size,
             )
 
         self.norm1 = nn.RMSNorm(embed_size)
@@ -469,13 +511,13 @@ class GPTBlock(nn.Module):
         self.norm2 = nn.RMSNorm(embed_size)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x, mask=None, past_key=None, past_value=None, position_ids=None):
+    def forward(self, x, mask=None, past_key=None, past_value=None, position_ids=None, is_causal=True):
         attn, new_key, new_value = self.self_attention(
             self.norm1(x),
             mask,
             past_key,
             past_value,
-            is_causal=True,
+            is_causal=is_causal,
             position_ids=position_ids,
         )
         x = x + self.dropout(attn)
@@ -513,6 +555,10 @@ class GPT(nn.Module):
         num_shared_experts=1,
         num_routed_experts=8,
         bias_update=False,
+        num_mtp_depth=0,
+        duo_heads_mask=None,
+        duo_window_size=None,
+        causal=True,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -523,6 +569,10 @@ class GPT(nn.Module):
         self.pad_id = pad_id
         self.rope_scaling = dict(rope_scaling) if rope_scaling else None
         self.final_logit_softcapping = final_logit_softcapping
+        self.num_mtp_depth = num_mtp_depth
+        self.causal = causal
+        self.duo_heads_mask = duo_heads_mask
+        self.duo_window_size = duo_window_size
 
         self.token_embedding = nn.Embedding(vocab_size, embed_size, padding_idx=pad_id)
 
@@ -553,22 +603,32 @@ class GPT(nn.Module):
                     num_shared_experts=num_shared_experts,
                     num_routed_experts=num_routed_experts,
                     bias_update=bias_update,
+                    duo_heads_mask=duo_heads_mask,
+                    duo_window_size=duo_window_size,
                 )
             )
         self.blocks = nn.ModuleList(blocks)
+        if num_mtp_depth > 0:
+            self.mtp_blocks = nn.ModuleList([
+                MTPBlock(embed_size, heads, kv_heads=kv_heads, dropout=dropout)
+                for _ in range(num_mtp_depth)
+            ])
         self.norm = nn.RMSNorm(embed_size)
         self.fc_out = nn.Linear(embed_size, vocab_size, bias=False)
         self.dropout = nn.Dropout(dropout)
 
-    def make_causal_mask(self, x, window_size=None, sink_tokens=0, document_ids=None):
+    def make_causal_mask(self, x, window_size=None, sink_tokens=0, document_ids=None, is_causal=True):
         N, seq_len = x.shape
-        causal = torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool).tril()
-        if window_size is not None:
-            within_window = torch.arange(seq_len, device=x.device).unsqueeze(0) > (
-                torch.arange(seq_len, device=x.device).unsqueeze(1) - window_size
-            )
-            is_sink = torch.arange(seq_len, device=x.device) < sink_tokens
-            causal = causal & (within_window | is_sink.unsqueeze(0))
+        if is_causal:
+            causal = torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool).tril()
+            if window_size is not None:
+                within_window = torch.arange(seq_len, device=x.device).unsqueeze(0) > (
+                    torch.arange(seq_len, device=x.device).unsqueeze(1) - window_size
+                )
+                is_sink = torch.arange(seq_len, device=x.device) < sink_tokens
+                causal = causal & (within_window | is_sink.unsqueeze(0))
+        else:
+            causal = torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool)
         causal = causal.unsqueeze(0).unsqueeze(1).expand(N, 1, seq_len, seq_len)
 
         if document_ids is not None:
@@ -588,15 +648,17 @@ class GPT(nn.Module):
             return torch.tensor(0.0)
         return torch.stack(losses).mean()
 
-    def forward(self, input_ids, past_keys=None, past_values=None, position_ids=None, document_ids=None):
+    def forward(self, input_ids, past_keys=None, past_values=None, position_ids=None, document_ids=None, return_mtp=False, is_causal=None):
         seq_len = input_ids.size(1)
         past_len = 0 if past_keys is None else past_keys[0].size(2 if past_keys[0].dim() == 4 else 1)
 
         if past_len + seq_len > self.max_length:
             raise ValueError("Sequence too long")
 
+        effective_causal = self.causal if is_causal is None else is_causal
+
         mask = (
-            self.make_causal_mask(input_ids, self.window_size, self.sink_tokens, document_ids)
+            self.make_causal_mask(input_ids, self.window_size, self.sink_tokens, document_ids, is_causal=effective_causal)
             if past_keys is None
             else None
         )
@@ -612,10 +674,10 @@ class GPT(nn.Module):
 
             if self.use_checkpointing and self.training and past_keys is None:
                 x, k, v = grad_checkpoint(
-                    block, x, mask, past_key, past_value, position_ids, use_reentrant=False
+                    block, x, mask, past_key, past_value, position_ids, effective_causal, use_reentrant=False
                 )
             else:
-                x, k, v = block(x, mask, past_key, past_value, position_ids)
+                x, k, v = block(x, mask, past_key, past_value, position_ids, is_causal=effective_causal)
 
             new_keys.append(k)
             new_values.append(v)
@@ -624,6 +686,19 @@ class GPT(nn.Module):
         logits = self.fc_out(x)
         if self.final_logit_softcapping is not None:
             logits = self.final_logit_softcapping * torch.tanh(logits / self.final_logit_softcapping)
+
+        if return_mtp and hasattr(self, "mtp_blocks") and len(self.mtp_blocks) > 0:
+            tok_emb = self.token_embedding(input_ids) * math.sqrt(self.embed_size)
+            mtp_logits = []
+            h_cur = x
+            for mtp_block in self.mtp_blocks:
+                h_cur = mtp_block(h_cur, tok_emb, mask=mask, is_causal=effective_causal)
+                l = self.fc_out(h_cur)
+                if self.final_logit_softcapping is not None:
+                    l = self.final_logit_softcapping * torch.tanh(l / self.final_logit_softcapping)
+                mtp_logits.append(l)
+            return logits, new_keys, new_values, mtp_logits
+
         return logits, new_keys, new_values
 
 
@@ -666,6 +741,10 @@ def build_model(
     num_shared_experts=1,
     num_routed_experts=8,
     bias_update=False,
+    num_mtp_depth=0,
+    duo_heads_mask=None,
+    duo_window_size=None,
+    causal=True,
     device="cpu",
 ):
     if kv_heads is None or kv_heads > heads:
@@ -697,6 +776,10 @@ def build_model(
         num_shared_experts=num_shared_experts,
         num_routed_experts=num_routed_experts,
         bias_update=bias_update,
+        num_mtp_depth=num_mtp_depth,
+        duo_heads_mask=duo_heads_mask,
+        duo_window_size=duo_window_size,
+        causal=causal,
     )
     model.apply(initialize_weights)
     model.fc_out.weight = model.token_embedding.weight

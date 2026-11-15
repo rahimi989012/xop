@@ -1,9 +1,173 @@
 import hashlib
 import struct
+import time
 
 import torch
 
 from .sampling import apply_repetition_penalty, apply_sampling
+
+
+class RadixTreeNode:
+    def __init__(self, token_ids=(), past_keys=None, past_values=None, parent=None):
+        self.token_ids = tuple(token_ids)
+        self.past_keys = past_keys
+        self.past_values = past_values
+        self.parent = parent
+        self.children = {}
+        self.last_access = time.time()
+
+    @property
+    def is_leaf(self):
+        return len(self.children) == 0
+
+
+class RadixAttentionCache:
+    def __init__(self, max_tokens=100000):
+        self.max_tokens = max_tokens
+        self.root = RadixTreeNode()
+        self.total_tokens = 0
+        self.stats = {"hits": 0, "misses": 0, "evictions": 0}
+
+    def match_prefix(self, token_ids):
+        if not token_ids:
+            return 0, None, None, self.root
+
+        tokens = list(token_ids)
+        curr = self.root
+        matched_len = 0
+        last_keys = None
+        last_values = None
+
+        idx = 0
+        while idx < len(tokens):
+            first_tok = tokens[idx]
+            if first_tok not in curr.children:
+                break
+            child = curr.children[first_tok]
+            child.last_access = time.time()
+            node_toks = child.token_ids
+            match_count = 0
+            for a, b in zip(tokens[idx:], node_toks):
+                if a == b:
+                    match_count += 1
+                else:
+                    break
+
+            if match_count == len(node_toks):
+                matched_len += match_count
+                idx += match_count
+                curr = child
+                last_keys = child.past_keys
+                last_values = child.past_values
+            else:
+                matched_len += match_count
+                break
+
+        if matched_len > 0:
+            self.stats["hits"] += 1
+        else:
+            self.stats["misses"] += 1
+
+        return matched_len, last_keys, last_values, curr
+
+    def insert(self, token_ids, past_keys, past_values):
+        if not token_ids:
+            return
+
+        tokens = tuple(token_ids)
+        curr = self.root
+        idx = 0
+
+        while idx < len(tokens):
+            first_tok = tokens[idx]
+            if first_tok not in curr.children:
+                new_node = RadixTreeNode(
+                    token_ids=tokens[idx:],
+                    past_keys=past_keys,
+                    past_values=past_values,
+                    parent=curr,
+                )
+                curr.children[first_tok] = new_node
+                self.total_tokens += len(tokens[idx:])
+                break
+
+            child = curr.children[first_tok]
+            child.last_access = time.time()
+            node_toks = child.token_ids
+
+            match_count = 0
+            for a, b in zip(tokens[idx:], node_toks):
+                if a == b:
+                    match_count += 1
+                else:
+                    break
+
+            if match_count == len(node_toks):
+                idx += match_count
+                curr = child
+            else:
+                split_keys = None
+                split_values = None
+                if child.past_keys is not None:
+                    split_keys = [k[..., :idx + match_count, :] if k.dim() == 4 else k[:, :idx + match_count] for k in child.past_keys]
+                    split_values = [v[..., :idx + match_count, :] if v.dim() == 4 else v[:, :idx + match_count] for v in child.past_values]
+
+                split_node = RadixTreeNode(
+                    token_ids=node_toks[:match_count],
+                    past_keys=split_keys,
+                    past_values=split_values,
+                    parent=curr,
+                )
+                child.token_ids = node_toks[match_count:]
+                child.parent = split_node
+
+                split_node.children[child.token_ids[0]] = child
+                curr.children[first_tok] = split_node
+
+                rem_tokens = tokens[idx + match_count:]
+                if rem_tokens:
+                    new_branch = RadixTreeNode(
+                        token_ids=rem_tokens,
+                        past_keys=past_keys,
+                        past_values=past_values,
+                        parent=split_node,
+                    )
+                    split_node.children[rem_tokens[0]] = new_branch
+                    self.total_tokens += len(rem_tokens)
+                break
+
+        if self.total_tokens > self.max_tokens:
+            self.evict_lru(self.total_tokens - self.max_tokens)
+
+    def evict_lru(self, num_tokens):
+        freed = 0
+        leaves = []
+
+        def collect_leaves(node):
+            if node.is_leaf and node != self.root:
+                leaves.append(node)
+            for ch in node.children.values():
+                collect_leaves(ch)
+
+        collect_leaves(self.root)
+        leaves.sort(key=lambda n: n.last_access)
+
+        for leaf in leaves:
+            if freed >= num_tokens:
+                break
+            p = leaf.parent
+            if p is not None:
+                first_tok = leaf.token_ids[0]
+                if first_tok in p.children:
+                    del p.children[first_tok]
+                    t_count = len(leaf.token_ids)
+                    freed += t_count
+                    self.total_tokens -= t_count
+                    self.stats["evictions"] += 1
+
+    def clear(self):
+        self.root = RadixTreeNode()
+        self.total_tokens = 0
 
 
 def _digest(parent, tokens):

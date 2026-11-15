@@ -160,6 +160,19 @@ class MctsAgentOrchestrator:
             elif state.completed_steps:
                 reward = 0.5 * (len(state.completed_steps) / max(1, len(state.completed_steps) + len(state.failed_steps)))
 
+            try:
+                import sys
+                from pathlib import Path as _P
+                root_gpt = str(_P(__file__).resolve().parent.parent / "gptpkg")
+                if root_gpt not in sys.path:
+                    sys.path.insert(0, root_gpt)
+                from gptmodel.grpo import prm_think_reward
+                think_scores = [prm_think_reward(getattr(s, "rationale", "")) for s in state.completed_steps]
+                if think_scores:
+                    reward += 0.2 * (sum(think_scores) / len(think_scores))
+            except Exception:
+                pass
+
             curr = node
             while curr is not None:
                 curr.visits += 1

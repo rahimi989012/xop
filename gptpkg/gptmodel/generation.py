@@ -83,6 +83,83 @@ def generate(
     return generated
 
 
+@torch.no_grad()
+def generate_mtp_speculative(
+    model,
+    tokenizer,
+    prompt_ids,
+    max_new_tokens=100,
+    temperature=0.7,
+    top_k=50,
+    top_p=0.9,
+    min_p=None,
+    repetition_penalty=1.0,
+    stop_ids=None,
+    **kwargs,
+):
+    device = prompt_ids.device
+    model.eval()
+    stop = {tokenizer.eos_id} | set(stop_ids or ())
+
+    res = model(prompt_ids, return_mtp=True)
+    if len(res) == 4:
+        logits, past_keys, past_values, mtp_logits = res
+    else:
+        logits, past_keys, past_values = res
+        mtp_logits = None
+
+    generated = []
+    cur_logits = logits[:, -1, :]
+    cur_mtp = mtp_logits[0][:, -1, :] if mtp_logits else None
+
+    while len(generated) < max_new_tokens:
+        tok1 = apply_sampling(cur_logits, temperature, top_k, top_p)
+        tok1_id = tok1.item()
+        if tok1_id in stop:
+            break
+        generated.append(tok1_id)
+        if len(generated) >= max_new_tokens:
+            break
+
+        if cur_mtp is not None:
+            tok2_pred = apply_sampling(cur_mtp, temperature, top_k, top_p)
+            tok2_id = tok2_pred.item()
+
+            res1 = model(tok1, past_keys=past_keys, past_values=past_values, return_mtp=True)
+            if len(res1) == 4:
+                logits1, past_keys, past_values, mtp1 = res1
+            else:
+                logits1, past_keys, past_values = res1
+                mtp1 = None
+
+            v_logits = logits1[:, -1, :]
+            v_tok = apply_sampling(v_logits, temperature, top_k, top_p)
+            v_id = v_tok.item()
+
+            if v_id == tok2_id:
+                if tok2_id in stop:
+                    break
+                generated.append(tok2_id)
+                res2 = model(tok2_pred, past_keys=past_keys, past_values=past_values, return_mtp=True)
+                if len(res2) == 4:
+                    logits2, past_keys, past_values, mtp2 = res2
+                else:
+                    logits2, past_keys, past_values = res2
+                    mtp2 = None
+                cur_logits = logits2[:, -1, :]
+                cur_mtp = mtp2[0][:, -1, :] if mtp2 else None
+            else:
+                cur_logits = v_logits
+                cur_mtp = mtp1[0][:, -1, :] if mtp1 else None
+        else:
+            res = model(tok1, past_keys=past_keys, past_values=past_values)
+            logits, past_keys, past_values = res[:3]
+            cur_logits = logits[:, -1, :]
+            cur_mtp = None
+
+    return generated
+
+
 def predict(model, tokenizer, text, device, **kwargs):
     prompt = build_prompt(tokenizer, text, device)
 
