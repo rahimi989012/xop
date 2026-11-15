@@ -2,7 +2,7 @@ import json
 import random
 
 CODE_TOOL_PROMPT = (
-    "You are a coding agent with access to these tools:\n{tools}\n"
+    "You are an autonomous AI agent capable of coding, system administration, and computer workflows with access to these tools:\n{tools}\n"
     "Reply with ONLY one JSON object: "
     '{{"type": "tool", "tool": "<name>", "arguments": {{...}}}} '
     'or {{"type": "final", "content": "<answer>"}}'
@@ -41,13 +41,28 @@ _CORE_TOOLS = [
     },
     {
         "name": "run_command",
-        "description": "Run a shell command in the workspace",
+        "description": "Run a shell or PowerShell command in the workspace",
         "arguments": {"command": "string"},
     },
     {
         "name": "git",
         "description": "Run a git subcommand in the workspace",
         "arguments": {"args": "string"},
+    },
+    {
+        "name": "ast_refactor",
+        "description": "Perform structural AST refactoring, search, or renaming",
+        "arguments": {"path": "string", "action": "string", "symbol": "string"},
+    },
+    {
+        "name": "code_index",
+        "description": "Search code symbols and AST graph indices",
+        "arguments": {"query": "string"},
+    },
+    {
+        "name": "lsp",
+        "description": "Query language server for diagnostics, definitions, and symbol references",
+        "arguments": {"action": "string", "path": "string"},
     },
 ]
 
@@ -82,7 +97,7 @@ def synthetic_tool_conversations(n=400, seed=7):
     conversations = []
     for i in range(n):
         name, correct, buggy, fixed, num, rng = _code_fixture(seed, i)
-        variant = i % 4
+        variant = i % 8
         fname = f"{name}.py"
 
         if variant == 0:
@@ -134,7 +149,7 @@ def synthetic_tool_conversations(n=400, seed=7):
                      "content": f"It defines {name}(), which takes arguments and returns "
                                 f"the computed result."})},
             ]
-        else:
+        elif variant == 3:
             turns = [
                 {"role": "user", "content": CODE_TOOL_PROMPT.format(tools=_tools_block(_CORE_TOOLS))
                  + "\n\nTask: list the files in the workspace, then check git status."},
@@ -148,6 +163,54 @@ def synthetic_tool_conversations(n=400, seed=7):
                 {"role": "assistant", "content": json.dumps(
                     {"type": "final",
                      "content": f"The workspace has {fname} and main.py; git is clean."})},
+            ]
+        elif variant == 4:
+            turns = [
+                {"role": "user", "content": CODE_TOOL_PROMPT.format(tools=_tools_block(_CORE_TOOLS))
+                 + "\n\nTask: Check system python environment and run diagnostic check."},
+                {"role": "assistant", "content": json.dumps(
+                    {"type": "tool", "tool": "run_command",
+                     "arguments": {"command": "python --version"}})},
+                {"role": "user", "content": "Python 3.11.9"},
+                {"role": "assistant", "content": json.dumps(
+                    {"type": "final",
+                     "content": "Verified system environment running Python 3.11.9."})},
+            ]
+        elif variant == 5:
+            turns = [
+                {"role": "user", "content": CODE_TOOL_PROMPT.format(tools=_tools_block(_CORE_TOOLS))
+                 + f"\n\nTask: Refactor {fname} to rename function {name} to {name}_optimized."},
+                {"role": "assistant", "content": json.dumps(
+                    {"type": "tool", "tool": "ast_refactor",
+                     "arguments": {"path": fname, "action": "rename", "symbol": f"{name}->{name}_optimized"}})},
+                {"role": "user", "content": f"Refactored {fname}: renamed {name} to {name}_optimized"},
+                {"role": "assistant", "content": json.dumps(
+                    {"type": "final",
+                     "content": f"Successfully refactored {name} to {name}_optimized in {fname} using AST analysis."})},
+            ]
+        elif variant == 6:
+            turns = [
+                {"role": "user", "content": CODE_TOOL_PROMPT.format(tools=_tools_block(_CORE_TOOLS))
+                 + f"\n\nTask: Find all references and declarations of {name} in the project."},
+                {"role": "assistant", "content": json.dumps(
+                    {"type": "tool", "tool": "code_index",
+                     "arguments": {"query": name}})},
+                {"role": "user", "content": json.dumps({"symbol": name, "declarations": [f"{fname}:1"], "references": ["main.py:12"]})},
+                {"role": "assistant", "content": json.dumps(
+                    {"type": "final",
+                     "content": f"Found symbol {name} declared in {fname} at line 1 and referenced in main.py."})},
+            ]
+        else:
+            turns = [
+                {"role": "user", "content": CODE_TOOL_PROMPT.format(tools=_tools_block(_CORE_TOOLS))
+                 + f"\n\nTask: Run language server diagnostics on {fname} to verify type safety."},
+                {"role": "assistant", "content": json.dumps(
+                    {"type": "tool", "tool": "lsp",
+                     "arguments": {"action": "diagnostics", "path": fname}})},
+                {"role": "user", "content": "[]"},
+                {"role": "assistant", "content": json.dumps(
+                    {"type": "final",
+                     "content": f"LSP diagnostics clean for {fname}: 0 errors, 0 warnings."})},
             ]
 
         conversations.append({"messages": turns})

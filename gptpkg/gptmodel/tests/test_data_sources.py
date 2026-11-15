@@ -71,7 +71,8 @@ def test_synthetic_tool_conversations_format():
                     assert parsed["tool"] in {
                         "read_file", "write_file", "edit_file",
                         "list_files", "search_text", "run_python",
-                        "run_command", "git",
+                        "run_command", "git", "ast_refactor",
+                        "code_index", "lsp",
                     }
                     assert isinstance(parsed["arguments"], dict)
                 else:

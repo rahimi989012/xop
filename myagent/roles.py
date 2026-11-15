@@ -18,12 +18,12 @@ class Role:
 
 class PlannerRole(Role):
     name = "planner"
-    system_prompt = "You are a planning agent for a coding task. Break the task into concrete, ordered steps."
+    system_prompt = "You are an autonomous planning agent for multi-step engineering and system tasks. Break the task into concrete, ordered steps."
 
 
 class CoderRole(Role):
     name = "coder"
-    system_prompt = "You are a coding agent. Implement the next step of the plan using the available tools."
+    system_prompt = "You are an autonomous execution agent. Implement the next step of the plan using the available tools."
 
 
 class TesterRole(Role):

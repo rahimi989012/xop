@@ -95,11 +95,14 @@ def generate_agent_synthetic(target_count=4000):
     base_convs = synthetic_tool_conversations(n=target_count)
     augmented = []
     thoughts = [
-        "First inspect the implementation to understand expected behavior.",
-        "Check parameters and return values to locate the logical defect.",
-        "The logic needs to handle edge cases and boundary conditions.",
-        "Write minimal, correct code and verify with an executable command.",
-        "Running tests proves the fix works before completing.",
+        "First inspect the workspace or file to understand existing behavior.",
+        "Check parameters, return values, or syntax to locate the defect.",
+        "The logic needs to handle edge cases, error conditions, and boundary values.",
+        "Plan tool invocations carefully to make minimal, verifiable changes.",
+        "Execute the system command or test suite to verify the solution.",
+        "Use AST refactoring and symbol index to navigate and update dependencies safely.",
+        "Inspect system environment and process status before running external operations.",
+        "Review language server diagnostics and error logs to confirm clean resolution.",
     ]
 
     for i, c in enumerate(base_convs):
