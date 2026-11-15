@@ -292,6 +292,47 @@ def run_benchmarks():
     print(f"PRM Neural Scorer: {t_prm_nn * 1000:.3f}ms for batch of 16 steps")
     print(f"PRM Rule-Based Step Verifier: {len(test_steps * 50) / max(t_prm_rule, 1e-6):,.0f} steps evaluated / sec")
 
+    print("\n--- 9. Transient Adapter Adaptation (TTT / PoT) Benchmark ---")
+    from gptmodel.ttt import PolicyOfThoughtsTrainer, TransientAdapterManager
+
+    ttt_model = build_model(
+        vocab_size=vocab_size,
+        pad_id=pad_id,
+        embed_size=256,
+        num_layers=4,
+        heads=4,
+        device=device,
+    )
+
+    t0 = time.time()
+    n_attached = TransientAdapterManager.attach(ttt_model, rank=4, alpha=8.0)
+    t_attach = time.time() - t0
+    ttt_mem = TransientAdapterManager.adapter_memory_bytes(ttt_model)
+
+    ttt_trainer = PolicyOfThoughtsTrainer(ttt_model, lr=1e-3)
+    p_demo = torch.randint(1, vocab_size, (1, 32), device=device)
+    c_demo = torch.randint(1, vocab_size, (1, 32), device=device)
+
+    t0 = time.time()
+    n_ttt_steps = 5
+    for _ in range(n_ttt_steps):
+        loss_val = ttt_trainer.adapt_step(p_demo, c_demo, reward=1.0)
+    t_adapt = (time.time() - t0) / n_ttt_steps
+
+    t0 = time.time()
+    n_detached = TransientAdapterManager.detach(ttt_model)
+    t_detach = time.time() - t0
+
+    results["ttt_adapter_count"] = n_attached
+    results["ttt_memory_kb"] = ttt_mem / 1024
+    results["ttt_attach_ms"] = t_attach * 1000
+    results["ttt_adapt_step_ms"] = t_adapt * 1000
+    results["ttt_detach_ms"] = t_detach * 1000
+
+    print(f"Attached {n_attached} micro-LoRA adapters in {t_attach * 1000:.2f}ms | VRAM Footprint: {ttt_mem / 1024:.2f} KB")
+    print(f"Test-Time Adaptation Step: {t_adapt * 1000:.2f}ms per step (backprop on adapter only)")
+    print(f"Detached {n_detached} adapters in {t_detach * 1000:.2f}ms (restored 100% original baseline)")
+
     with open("benchmark_results.json", "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
     print("\nBenchmark results saved to benchmark_results.json")

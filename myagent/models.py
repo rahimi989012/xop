@@ -159,6 +159,21 @@ class LocalGPTProvider(LLMProvider):
         grammar = ToolCallGrammar(valid_tools=valid_tools)
         self.logits_processor = GrammarLogitsProcessor(self.tokenizer, grammar=grammar)
 
+    def enable_ttt(self, rank=4, alpha=8.0, lr=1e-3):
+        from gptmodel.ttt import PolicyOfThoughtsTrainer, TransientAdapterManager
+        TransientAdapterManager.attach(self.model, rank=rank, alpha=alpha)
+        self._ttt_trainer = PolicyOfThoughtsTrainer(self.model, lr=lr, tokenizer=self.tokenizer)
+
+    def disable_ttt(self):
+        from gptmodel.ttt import TransientAdapterManager
+        TransientAdapterManager.detach(self.model)
+        self._ttt_trainer = None
+
+    def adapt_from_execution(self, prompt, candidate, success, steps=3):
+        if getattr(self, "_ttt_trainer", None) is not None:
+            return self._ttt_trainer.adapt_from_execution(prompt, candidate, success=success, steps=steps)
+        return 0.0
+
     def _predict(self, prompt):
         from gptmodel.generation import predict, speculative_predict
 

@@ -123,68 +123,80 @@ class MctsNode:
 
 
 class MctsAgentOrchestrator:
-    def __init__(self, workspace, model, max_simulations=3, branch_factor=2, **agent_kwargs):
+    def __init__(self, workspace, model, max_simulations=3, branch_factor=2, enable_ttt=False, **agent_kwargs):
         self.workspace = Path(workspace)
         self.model = model
         self.max_simulations = max_simulations
         self.branch_factor = branch_factor
+        self.enable_ttt = enable_ttt
         self.agent_kwargs = agent_kwargs
 
     def run(self, task):
+        if self.enable_ttt and hasattr(self.model, "enable_ttt"):
+            self.model.enable_ttt()
+
         root = MctsNode(plan_variation="primary")
         best_state = None
         best_val = -float("inf")
 
-        for sim in range(self.max_simulations):
-            node = root
-            while node.children:
-                node = max(node.children, key=lambda ch: ch.ucb())
+        try:
+            for sim in range(self.max_simulations):
+                node = root
+                while node.children:
+                    node = max(node.children, key=lambda ch: ch.ucb())
 
-            if node.visits > 0 and len(node.children) < self.branch_factor:
-                for b in range(self.branch_factor):
-                    child = MctsNode(plan_variation=f"branch_{sim}_{b}", parent=node)
-                    node.children.append(child)
-                node = node.children[0]
+                if node.visits > 0 and len(node.children) < self.branch_factor:
+                    for b in range(self.branch_factor):
+                        child = MctsNode(plan_variation=f"branch_{sim}_{b}", parent=node)
+                        node.children.append(child)
+                    node = node.children[0]
 
-            task_with_plan = task
-            if node.plan_variation != "primary":
-                task_with_plan = f"{task}\n\nExecution strategy: {node.plan_variation}"
+                task_with_plan = task
+                if node.plan_variation != "primary":
+                    task_with_plan = f"{task}\n\nExecution strategy: {node.plan_variation}"
 
-            agent = CodingAgent(workspace=self.workspace, model=self.model, **self.agent_kwargs)
-            state = agent.run(task_with_plan)
-            node.state = state
+                agent = CodingAgent(workspace=self.workspace, model=self.model, **self.agent_kwargs)
+                state = agent.run(task_with_plan)
+                node.state = state
 
-            reward = 0.0
-            if state.status == "done":
-                reward = 1.0
-            elif state.completed_steps:
-                reward = 0.5 * (len(state.completed_steps) / max(1, len(state.completed_steps) + len(state.failed_steps)))
+                reward = 0.0
+                if state.status == "done":
+                    reward = 1.0
+                elif state.completed_steps:
+                    reward = 0.5 * (len(state.completed_steps) / max(1, len(state.completed_steps) + len(state.failed_steps)))
 
-            try:
-                import sys
-                from pathlib import Path as _P
-                root_gpt = str(_P(__file__).resolve().parent.parent / "gptpkg")
-                if root_gpt not in sys.path:
-                    sys.path.insert(0, root_gpt)
-                from gptmodel.grpo import prm_think_reward
-                think_scores = [prm_think_reward(getattr(s, "rationale", "")) for s in state.completed_steps]
-                if think_scores:
-                    reward += 0.2 * (sum(think_scores) / len(think_scores))
-            except Exception:
-                pass
+                try:
+                    import sys
+                    from pathlib import Path as _P
+                    root_gpt = str(_P(__file__).resolve().parent.parent / "gptpkg")
+                    if root_gpt not in sys.path:
+                        sys.path.insert(0, root_gpt)
+                    from gptmodel.grpo import prm_think_reward
+                    think_scores = [prm_think_reward(getattr(s, "rationale", "")) for s in state.completed_steps]
+                    if think_scores:
+                        reward += 0.2 * (sum(think_scores) / len(think_scores))
+                except Exception:
+                    pass
 
-            curr = node
-            while curr is not None:
-                curr.visits += 1
-                curr.value += reward
-                curr = curr.parent
+                if self.enable_ttt and hasattr(self.model, "adapt_from_execution"):
+                    success = (state.status == "done")
+                    self.model.adapt_from_execution(task_with_plan, state.final_answer or "state", success=success, steps=2)
 
-            if reward > best_val or best_state is None:
-                best_val = reward
-                best_state = state
+                curr = node
+                while curr is not None:
+                    curr.visits += 1
+                    curr.value += reward
+                    curr = curr.parent
 
-            if best_val >= 1.0:
-                break
+                if reward > best_val or best_state is None:
+                    best_val = reward
+                    best_state = state
+
+                if best_val >= 1.0:
+                    break
+        finally:
+            if self.enable_ttt and hasattr(self.model, "disable_ttt"):
+                self.model.disable_ttt()
 
         return best_state
 
