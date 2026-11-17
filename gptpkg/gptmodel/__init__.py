@@ -90,7 +90,7 @@ from .sampling import (
     top_k_filtering,
     top_p_filtering,
 )
-from .tokenizer import Tokenizer, format_chat, write_corpus_from_ultrachat
+from .tokenizer import QwenTokenizer, Tokenizer, format_chat, write_corpus_from_ultrachat
 from .train import (
     build_optimizer_and_scheduler,
     evaluate,

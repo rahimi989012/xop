@@ -290,3 +290,128 @@ def write_corpus_from_ultrachat(train_data, path):
     with open(path, "w", encoding="utf-8") as f:
         for item in train_data:
             f.write(format_chat(item["messages"]) + "\n")
+
+
+class QwenTokenizer:
+    def __init__(self, vocab_dict, merges_lines, added_tokens_dict=None):
+        from pathlib import Path
+        self.vocab = dict(vocab_dict)
+        self.inv_vocab = {v: k for k, v in self.vocab.items()}
+        self.bpe_ranks = {tuple(m): i for i, m in enumerate(merges_lines)}
+        self.b2u = self._bytes_to_unicode()
+        self.u2b = {v: k for k, v in self.b2u.items()}
+        self.pat = re.compile(r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\w]?[^\W\d_]+|\d| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+""")
+        self._cache = {}
+
+        self.pad_id = 151643
+        self.sos_id = 151644
+        self.eos_id = 151645
+        self.user_start_id = 151644
+        self.user_end_id = 151645
+        self.assistant_start_id = 151644
+        self.assistant_end_id = 151645
+
+        if added_tokens_dict:
+            for tok_str, tok_id in added_tokens_dict.items():
+                self.vocab[tok_str] = tok_id
+                self.inv_vocab[tok_id] = tok_str
+
+    @property
+    def vocab_size(self):
+        return len(self.vocab)
+
+    @classmethod
+    def load(cls, dir_or_file):
+        from pathlib import Path
+        p = Path(dir_or_file)
+        if p.is_dir():
+            vocab_p = p / "vocab.json"
+            merges_p = p / "merges.txt"
+            tok_p = p / "tokenizer.json"
+        else:
+            vocab_p = p.parent / "vocab.json"
+            merges_p = p.parent / "merges.txt"
+            tok_p = p
+
+        with open(vocab_p, "r", encoding="utf-8") as f:
+            vocab = json.load(f)
+
+        with open(merges_p, "r", encoding="utf-8") as f:
+            merges = [line.strip().split() for line in f if line.strip() and not line.startswith("#")]
+
+        added = {}
+        if tok_p.exists():
+            with open(tok_p, "r", encoding="utf-8") as f:
+                t_data = json.load(f)
+                for a in t_data.get("added_tokens", []):
+                    added[a["content"]] = a["id"]
+
+        return cls(vocab, merges, added)
+
+    def _bytes_to_unicode(self):
+        bs = (
+            list(range(ord("!"), ord("~") + 1))
+            + list(range(ord("¡"), ord("¬") + 1))
+            + list(range(ord("®"), ord("ÿ") + 1))
+        )
+        cs = bs[:]
+        n = 0
+        for b in range(2**8):
+            if b not in bs:
+                bs.append(b)
+                cs.append(2**8 + n)
+                n += 1
+        return dict(zip(bs, [chr(n) for n in cs]))
+
+    def _bpe(self, token):
+        if token in self._cache:
+            return self._cache[token]
+        word = tuple(token)
+        pairs = set(zip(word[:-1], word[1:]))
+        if not pairs:
+            return [token]
+        while True:
+            bigram = min(pairs, key=lambda pair: self.bpe_ranks.get(pair, float("inf")))
+            if bigram not in self.bpe_ranks:
+                break
+            first, second = bigram
+            new_word = []
+            i = 0
+            while i < len(word):
+                try:
+                    j = word.index(first, i)
+                    new_word.extend(word[i:j])
+                    i = j
+                except ValueError:
+                    new_word.extend(word[i:])
+                    break
+                if word[i] == first and i < len(word) - 1 and word[i + 1] == second:
+                    new_word.append(first + second)
+                    i += 2
+                else:
+                    new_word.append(word[i])
+                    i += 1
+            word = tuple(new_word)
+            if len(word) == 1:
+                break
+            pairs = set(zip(word[:-1], word[1:]))
+        res = list(word)
+        if len(self._cache) < 200000:
+            self._cache[token] = res
+        return res
+
+    def encode(self, text, add_sos_eos=False):
+        tokens = []
+        for m in self.pat.finditer(text):
+            piece = m.group()
+            encoded = "".join(self.b2u[b] for b in piece.encode("utf-8"))
+            bpe_tokens = self._bpe(encoded)
+            tokens.extend(self.vocab[t] for t in bpe_tokens if t in self.vocab)
+        if add_sos_eos:
+            return [self.sos_id] + tokens + [self.eos_id]
+        return tokens
+
+    def decode(self, ids, skip_special=True):
+        chars = "".join(self.inv_vocab.get(t, "") for t in ids)
+        b = bytes([self.u2b[c] for c in chars if c in self.u2b])
+        return b.decode("utf-8", errors="replace")

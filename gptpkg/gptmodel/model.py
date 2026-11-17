@@ -15,12 +15,13 @@ def _yarn_correction_dim(num_rotations, dim, base, max_pos):
 
 
 class RotaryEmbedding:
-    def __init__(self, dim, base=10000, scaling_factor=1.0, rope_scaling=None):
+    def __init__(self, dim, base=10000, scaling_factor=1.0, rope_scaling=None, interleaved=True):
         self.dim = dim
         self.scaling_factor = scaling_factor
         self.rope_scaling = dict(rope_scaling) if rope_scaling else None
         self.mscale = 1.0
         self.base = base
+        self.interleaved = interleaved
 
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
 
@@ -54,6 +55,8 @@ class RotaryEmbedding:
 
         t = torch.arange(seq_len, device=device).float()
         freqs = torch.outer(t, self.inv_freq.to(device))
+        if not self.interleaved:
+            freqs = torch.cat((freqs, freqs), dim=-1)
         cos = torch.cos(freqs) * self.mscale
         sin = torch.sin(freqs) * self.mscale
         self.cache[key] = (cos, sin)
@@ -65,12 +68,20 @@ class RotaryEmbedding:
         return cos[position_ids], sin[position_ids]
 
     def apply_rotary(self, x, cos, sin):
+        cos = cos.to(dtype=x.dtype)
+        sin = sin.to(dtype=x.dtype)
         if cos.dim() == 2:
             cos = cos.unsqueeze(0).unsqueeze(1)
             sin = sin.unsqueeze(0).unsqueeze(1)
         elif cos.dim() == 3:
             cos = cos.unsqueeze(1)
             sin = sin.unsqueeze(1)
+        if not self.interleaved:
+            d = x.shape[-1]
+            x1 = x[..., : d // 2]
+            x2 = x[..., d // 2 :]
+            rot = torch.cat((-x2, x1), dim=-1)
+            return (x * cos) + (rot * sin)
         x1 = x[..., ::2]
         x2 = x[..., 1::2]
         return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2).contiguous()
@@ -102,6 +113,11 @@ class MultiHeadSelfAttention(nn.Module):
         use_flashinfer=False,
         duo_heads_mask=None,
         duo_window_size=None,
+        qkv_bias=False,
+        qk_norm=True,
+        attn_out_bias=False,
+        rope_base=10000,
+        rope_interleaved=True,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -115,18 +131,20 @@ class MultiHeadSelfAttention(nn.Module):
         self.use_flashinfer = use_flashinfer
         self.duo_heads_mask = duo_heads_mask
         self.duo_window_size = duo_window_size
+        self.qk_norm = qk_norm
 
         assert self.head_dim * heads == embed_size
         assert self.heads % self.kv_heads == 0
         self.num_groups = self.heads // self.kv_heads
 
-        self.values = nn.Linear(embed_size, self.kv_heads * self.head_dim, bias=False)
-        self.keys = nn.Linear(embed_size, self.kv_heads * self.head_dim, bias=False)
-        self.queries = nn.Linear(embed_size, embed_size, bias=False)
-        self.fc_out = nn.Linear(embed_size, embed_size)
-        self.rope = RotaryEmbedding(self.head_dim, scaling_factor=rope_scaling_factor, rope_scaling=rope_scaling)
-        self.q_norm = nn.RMSNorm(self.head_dim)
-        self.k_norm = nn.RMSNorm(self.head_dim)
+        self.values = nn.Linear(embed_size, self.kv_heads * self.head_dim, bias=qkv_bias)
+        self.keys = nn.Linear(embed_size, self.kv_heads * self.head_dim, bias=qkv_bias)
+        self.queries = nn.Linear(embed_size, embed_size, bias=qkv_bias)
+        self.fc_out = nn.Linear(embed_size, embed_size, bias=attn_out_bias)
+        self.rope = RotaryEmbedding(self.head_dim, base=rope_base, scaling_factor=rope_scaling_factor, rope_scaling=rope_scaling, interleaved=rope_interleaved)
+        if qk_norm:
+            self.q_norm = nn.RMSNorm(self.head_dim)
+            self.k_norm = nn.RMSNorm(self.head_dim)
 
     def forward(self, x, mask=None, past_key=None, past_value=None, is_causal=False, position_ids=None):
         N, seq_len, _ = x.shape
@@ -134,8 +152,9 @@ class MultiHeadSelfAttention(nn.Module):
         k = self.keys(x).view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
         v = self.values(x).view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
+        if self.qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         if self.qk_clip is not None:
             q = torch.clamp(q, -self.qk_clip, self.qk_clip)
@@ -449,6 +468,12 @@ class GPTBlock(nn.Module):
         bias_update=False,
         duo_heads_mask=None,
         duo_window_size=None,
+        qkv_bias=False,
+        qk_norm=True,
+        intermediate_size=None,
+        attn_out_bias=False,
+        rope_base=10000,
+        rope_interleaved=True,
     ):
         super().__init__()
         self.layer_type = layer_type
@@ -483,10 +508,15 @@ class GPTBlock(nn.Module):
                 use_flashinfer=use_flashinfer,
                 duo_heads_mask=duo_heads_mask,
                 duo_window_size=duo_window_size,
+                qkv_bias=qkv_bias,
+                qk_norm=qk_norm,
+                attn_out_bias=attn_out_bias,
+                rope_base=rope_base,
+                rope_interleaved=rope_interleaved,
             )
 
         self.norm1 = nn.RMSNorm(embed_size)
-        hidden_dim = int(8 * embed_size / 3)
+        hidden_dim = intermediate_size if intermediate_size is not None else int(8 * embed_size / 3)
 
         self.use_moe = use_moe or use_deepseek_moe
         self.num_experts = num_experts
@@ -572,6 +602,13 @@ class GPT(nn.Module):
         duo_heads_mask=None,
         duo_window_size=None,
         causal=True,
+        qkv_bias=False,
+        qk_norm=True,
+        intermediate_size=None,
+        attn_out_bias=False,
+        rope_base=10000,
+        rope_interleaved=True,
+        scale_embeddings=True,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -586,6 +623,7 @@ class GPT(nn.Module):
         self.causal = causal
         self.duo_heads_mask = duo_heads_mask
         self.duo_window_size = duo_window_size
+        self.scale_embeddings = scale_embeddings
 
         self.token_embedding = nn.Embedding(vocab_size, embed_size, padding_idx=pad_id)
 
@@ -618,6 +656,12 @@ class GPT(nn.Module):
                     bias_update=bias_update,
                     duo_heads_mask=duo_heads_mask,
                     duo_window_size=duo_window_size,
+                    qkv_bias=qkv_bias,
+                    qk_norm=qk_norm,
+                    intermediate_size=intermediate_size,
+                    attn_out_bias=attn_out_bias,
+                    rope_base=rope_base,
+                    rope_interleaved=rope_interleaved,
                 )
             )
         self.blocks = nn.ModuleList(blocks)
@@ -676,7 +720,10 @@ class GPT(nn.Module):
             else None
         )
 
-        x = self.dropout(self.token_embedding(input_ids) * math.sqrt(self.embed_size))
+        tok_emb = self.token_embedding(input_ids)
+        if self.scale_embeddings:
+            tok_emb = tok_emb * math.sqrt(self.embed_size)
+        x = self.dropout(tok_emb)
 
         new_keys = []
         new_values = []
@@ -758,6 +805,13 @@ def build_model(
     duo_heads_mask=None,
     duo_window_size=None,
     causal=True,
+    qkv_bias=False,
+    qk_norm=True,
+    intermediate_size=None,
+    attn_out_bias=False,
+    rope_base=10000,
+    rope_interleaved=True,
+    scale_embeddings=True,
     device="cpu",
 ):
     if kv_heads is None or kv_heads > heads:
@@ -793,6 +847,13 @@ def build_model(
         duo_heads_mask=duo_heads_mask,
         duo_window_size=duo_window_size,
         causal=causal,
+        qkv_bias=qkv_bias,
+        qk_norm=qk_norm,
+        intermediate_size=intermediate_size,
+        attn_out_bias=attn_out_bias,
+        rope_base=rope_base,
+        rope_interleaved=rope_interleaved,
+        scale_embeddings=scale_embeddings,
     )
     model.apply(initialize_weights)
     model.fc_out.weight = model.token_embedding.weight

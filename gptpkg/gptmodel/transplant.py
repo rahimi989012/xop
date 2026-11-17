@@ -43,16 +43,27 @@ def map_donor_keys(donor_state_dict, layer_slice=None):
                         mapped[f"blocks.{dst_layer}.self_attention.values.weight"] = v
                     elif sub == "self_attn.o_proj.weight":
                         mapped[f"blocks.{dst_layer}.self_attention.fc_out.weight"] = v
+                    elif sub == "self_attn.q_proj.bias":
+                        mapped[f"blocks.{dst_layer}.self_attention.queries.bias"] = v
+                    elif sub == "self_attn.k_proj.bias":
+                        mapped[f"blocks.{dst_layer}.self_attention.keys.bias"] = v
+                    elif sub == "self_attn.v_proj.bias":
+                        mapped[f"blocks.{dst_layer}.self_attention.values.bias"] = v
+                    elif sub == "self_attn.o_proj.bias":
+                        mapped[f"blocks.{dst_layer}.self_attention.fc_out.bias"] = v
                     elif sub == "mlp.gate_proj.weight":
                         mapped[f"blocks.{dst_layer}.feed_forward.w1.weight"] = v
-                    elif sub == "mlp.down_proj.weight":
-                        mapped[f"blocks.{dst_layer}.feed_forward.w2.weight"] = v
                     elif sub == "mlp.up_proj.weight":
+                        mapped[f"blocks.{dst_layer}.feed_forward.w2.weight"] = v
+                    elif sub == "mlp.down_proj.weight":
                         mapped[f"blocks.{dst_layer}.feed_forward.w3.weight"] = v
                     elif sub in ("input_layernorm.weight", "ln_1.weight"):
                         mapped[f"blocks.{dst_layer}.norm1.weight"] = v
                     elif sub in ("post_attention_layernorm.weight", "ln_2.weight"):
                         mapped[f"blocks.{dst_layer}.norm2.weight"] = v
+
+    if "fc_out.weight" not in mapped and "token_embedding.weight" in mapped:
+        mapped["fc_out.weight"] = mapped["token_embedding.weight"]
 
     return mapped, len(layer_indices)
 
@@ -68,18 +79,43 @@ def transplant_weights(donor_path, out_path, layer_slice=None, extra_config=None
 
     mapped_state, n_layers = map_donor_keys(donor_state, layer_slice=layer_slice)
 
+    cfg_file = p.parent / "config.json"
+    donor_cfg = {}
+    if cfg_file.exists():
+        with open(cfg_file, "r", encoding="utf-8") as f:
+            donor_cfg = json.load(f)
+
     embed_w = mapped_state.get("token_embedding.weight")
-    vocab_size = embed_w.size(0) if embed_w is not None else 32000
-    embed_size = embed_w.size(1) if embed_w is not None else 512
+    vocab_size = donor_cfg.get("vocab_size", embed_w.size(0) if embed_w is not None else 32000)
+    embed_size = donor_cfg.get("hidden_size", embed_w.size(1) if embed_w is not None else 512)
+    heads = donor_cfg.get("num_attention_heads", 8)
+    kv_heads = donor_cfg.get("num_key_value_heads", heads)
+    intermediate_size = donor_cfg.get("intermediate_size", int(8 * embed_size / 3))
+    max_length = donor_cfg.get("max_position_embeddings", 2048)
+    pad_id = donor_cfg.get("pad_token_id", 0)
+    if pad_id is None:
+        pad_id = 151643
+
+    has_qkv_bias = any(".self_attention.queries.bias" in k for k in mapped_state)
+    has_attn_out_bias = any(".self_attention.fc_out.bias" in k for k in mapped_state)
+    rope_base = float(donor_cfg.get("rope_theta", 1000000.0))
 
     config = {
         "vocab_size": vocab_size,
-        "pad_id": 0,
+        "pad_id": pad_id,
         "embed_size": embed_size,
         "num_layers": n_layers,
-        "heads": 8,
-        "dropout": 0.1,
-        "max_length": 2048,
+        "heads": heads,
+        "kv_heads": kv_heads,
+        "intermediate_size": intermediate_size,
+        "qkv_bias": has_qkv_bias,
+        "attn_out_bias": has_attn_out_bias,
+        "qk_norm": False,
+        "rope_base": rope_base,
+        "rope_interleaved": False,
+        "scale_embeddings": False,
+        "dropout": 0.0,
+        "max_length": min(max_length, 4096),
     }
 
     if extra_config:
