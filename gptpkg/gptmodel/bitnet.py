@@ -20,6 +20,14 @@ class BitLinear(nn.Linear):
         super().__init__(in_features, out_features, bias=bias)
         self.rms_norm = nn.RMSNorm(in_features)
 
+    @classmethod
+    def from_float(cls, linear):
+        layer = cls(linear.in_features, linear.out_features, bias=(linear.bias is not None))
+        layer.weight.data.copy_(linear.weight.data)
+        if linear.bias is not None:
+            layer.bias.data.copy_(linear.bias.data)
+        return layer
+
     def forward(self, x):
         normed = self.rms_norm(x)
         w_q = weight_quant(self.weight)
@@ -30,10 +38,7 @@ class BitLinear(nn.Linear):
 def quantize_model_bitnet(model):
     for name, module in list(model.named_children()):
         if isinstance(module, nn.Linear) and name != "fc_out":
-            new_linear = BitLinear(module.in_features, module.out_features, bias=(module.bias is not None))
-            new_linear.weight.data.copy_(module.weight.data)
-            if module.bias is not None:
-                new_linear.bias.data.copy_(module.bias.data)
+            new_linear = BitLinear.from_float(module)
             setattr(model, name, new_linear)
         else:
             quantize_model_bitnet(module)

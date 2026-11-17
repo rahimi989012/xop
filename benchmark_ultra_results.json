@@ -1,0 +1,51 @@
+{
+  "kv_memory_scaling": {
+    "1024": {
+      "uncompressed_kb": 1536.0,
+      "pyramid_kv_kb": 384.0,
+      "kivi_2bit_kb": 217.5,
+      "compound_kb": 55.5,
+      "compound_savings_ratio": 27.675675675675677
+    },
+    "4096": {
+      "uncompressed_kb": 6144.0,
+      "pyramid_kv_kb": 603.0,
+      "kivi_2bit_kb": 865.5,
+      "compound_kb": 86.296875,
+      "compound_savings_ratio": 71.19608908202063
+    },
+    "8192": {
+      "uncompressed_kb": 12288.0,
+      "pyramid_kv_kb": 603.0,
+      "kivi_2bit_kb": 1729.5,
+      "compound_kb": 86.296875,
+      "compound_savings_ratio": 142.39217816404127
+    },
+    "16384": {
+      "uncompressed_kb": 24576.0,
+      "pyramid_kv_kb": 603.0,
+      "kivi_2bit_kb": 3457.5,
+      "compound_kb": 86.296875,
+      "compound_savings_ratio": 284.78435632808254
+    }
+  },
+  "attention_latency_2048_ms": {
+    "dense_attention_ms": 2.478361129760742,
+    "native_sparse_attention_ms": 2.41549015045166,
+    "speedup": 1.0260282490894554
+  },
+  "flash_decoding_4096_step_ms": 36.31603717803955,
+  "parameter_compression": {
+    "fp32_bytes": 2359296,
+    "fp16_bytes": 1179648,
+    "mxfp4_bytes": 368640,
+    "bitnet_1_58_bytes": 116490.24,
+    "mxfp4_savings": 3.2,
+    "bitnet_savings": 10.126582278481012
+  },
+  "speculative_eagle2": {
+    "standard_tok_s": 134.23851886180134,
+    "eagle2_speculative_tok_s": 57.9049748005985,
+    "speedup": 0.43135886250511835
+  }
+}

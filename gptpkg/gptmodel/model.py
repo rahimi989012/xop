@@ -463,6 +463,12 @@ class GPTBlock(nn.Module):
             )
         elif layer_type == "ssm":
             self.self_attention = Mamba2Block(embed_size)
+        elif layer_type == "nsa":
+            from .nsa import NativeSparseAttention
+            self.self_attention = NativeSparseAttention(embed_size, heads)
+        elif layer_type == "infini":
+            from .nsa import InfiniAttention
+            self.self_attention = InfiniAttention(embed_size, heads)
         else:
             self.self_attention = MultiHeadSelfAttention(
                 embed_size,
@@ -512,14 +518,21 @@ class GPTBlock(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x, mask=None, past_key=None, past_value=None, position_ids=None, is_causal=True):
-        attn, new_key, new_value = self.self_attention(
-            self.norm1(x),
-            mask,
-            past_key,
-            past_value,
-            is_causal=is_causal,
-            position_ids=position_ids,
-        )
+        if self.layer_type == "nsa":
+            past_kv = (past_key, past_value) if past_key is not None else None
+            attn, (new_key, new_value) = self.self_attention(self.norm1(x), mask=mask, past_kv=past_kv)
+        elif self.layer_type == "infini":
+            past_mem = (past_key, past_value) if past_key is not None else None
+            attn, (new_key, new_value) = self.self_attention(self.norm1(x), memory=past_mem)
+        else:
+            attn, new_key, new_value = self.self_attention(
+                self.norm1(x),
+                mask,
+                past_key,
+                past_value,
+                is_causal=is_causal,
+                position_ids=position_ids,
+            )
         x = x + self.dropout(attn)
         ff = self.feed_forward(self.norm2(x))
         x = x + self.dropout(ff)

@@ -100,3 +100,9 @@ from .train import (
 )
 from .utils import get_device, set_seed
 from .zero import OffloadAdamW, build_offload_optimizer
+from .nsa import NativeSparseAttention, InfiniAttention
+from .layer_arch import CrossLayerAttention, CrossLayerAttentionManager, YoCoDecoderStack, YoCoCrossAttention
+from .kv_compression import PyramidKVCacheManager, KIVIQuantizedKVCache, SnapKVEvictor
+from .mxfp4 import quantize_to_mxfp4, dequantize_mxfp4, MXFP4Linear, quantize_model_mxfp4, HybridPrecisionPipeline
+from .speculative_tree import Eagle2DraftHead, DynamicTreeDraftEngine, generate_eagle2_speculative
+from .flash_decode import flash_decode_chunked, ChunkedPrefillScheduler, generate_chunked_prefill
