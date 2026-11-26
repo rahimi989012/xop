@@ -480,8 +480,7 @@ class ModelAPIService:
 
     def handle_anthropic_count_tokens(self, body):
         messages = anthropic_to_internal(body)
-        with self._lock:
-            n = self.backend.count_tokens(messages)
+        n = self.backend.count_tokens(messages)
         return {"input_tokens": n}
 
     def handle_anthropic_messages(self, body):
@@ -497,8 +496,7 @@ class ModelAPIService:
 
         if body.get("stream"):
             def _iter_events():
-                with self._lock:
-                    in_tok = self.backend.count_tokens(messages)
+                in_tok = self.backend.count_tokens(messages)
                 start_msg = {
                     "id": msg_id,
                     "type": "message",
@@ -520,6 +518,7 @@ class ModelAPIService:
                 json_hold = False
                 block_idx = 0
                 open_block_type = None
+                emitted_text = False
                 raw = ""
                 out_tok = 0
 
@@ -528,7 +527,7 @@ class ModelAPIService:
                     block_idx += 1
 
                 def _ensure_block(btype):
-                    nonlocal open_block_type
+                    nonlocal open_block_type, emitted_text
                     if open_block_type == btype:
                         return []
                     evs = []
@@ -539,6 +538,7 @@ class ModelAPIService:
                     if btype == "thinking":
                         evs.append(("content_block_start", {"type": "content_block_start", "index": block_idx, "content_block": {"type": "thinking", "thinking": ""}}))
                     else:
+                        emitted_text = True
                         evs.append(("content_block_start", {"type": "content_block_start", "index": block_idx, "content_block": {"type": "text", "text": ""}}))
                     return evs
 
@@ -670,8 +670,8 @@ class ModelAPIService:
                     for ev in _close_block():
                         yield ev
 
-                    if block_idx == 0 and not parsed["tool_calls"] and not parsed["thinking"]:
-                        fallback = parsed["text"] or strip_tool_tags(raw).strip() or raw.strip() or "Done."
+                    if not emitted_text and not parsed["tool_calls"]:
+                        fallback = parsed["text"] or parsed["thinking"] or strip_tool_tags(raw).strip() or raw.strip() or "Done."
                         for ev in _ensure_block("text"):
                             yield ev
                         yield ("content_block_delta", {"type": "content_block_delta", "index": block_idx, "delta": {"type": "text_delta", "text": fallback}})
@@ -708,8 +708,8 @@ class ModelAPIService:
             content_blocks.append({"type": "thinking", "thinking": parsed["thinking"]})
         if parsed["text"]:
             content_blocks.append({"type": "text", "text": parsed["text"]})
-        elif not parsed["tool_calls"] and not parsed["thinking"]:
-            content_blocks.append({"type": "text", "text": strip_tool_tags(raw).strip() or raw.strip() or "Done."})
+        elif not parsed["tool_calls"]:
+            content_blocks.append({"type": "text", "text": parsed["thinking"] or strip_tool_tags(raw).strip() or raw.strip() or "Done."})
         for tc in parsed["tool_calls"]:
             content_blocks.append({
                 "type": "tool_use",

@@ -163,7 +163,8 @@ class AtomicToolSchemaProcessor:
     def __init__(self, tokenizer, tool_specs=None, top_k_candidates=128):
         self.tokenizer = tokenizer
         self.specs = list(tool_specs or [])
-        self.allowed_names = [s["name"] for s in self.specs if s.get("name")]
+        self.specs_by_name = {s["name"]: s for s in self.specs if s.get("name")}
+        self.allowed_names = list(self.specs_by_name.keys())
         self.top_k_candidates = top_k_candidates
         self.tool_start_id = getattr(tokenizer, "tool_call_start_id", 151657)
         self.tool_end_id = getattr(tokenizer, "tool_call_end_id", 151658)
@@ -186,7 +187,11 @@ class AtomicToolSchemaProcessor:
         if not name or (self.allowed_names and name not in self.allowed_names):
             return False
         args = obj.get("arguments")
-        return isinstance(args, dict)
+        if not isinstance(args, dict):
+            return False
+        spec = self.specs_by_name.get(name) or {}
+        req = (spec.get("parameters") or {}).get("required") or []
+        return all(k in args for k in req)
 
     def _prefix_valid(self, s):
         st = s.lstrip()
@@ -200,6 +205,16 @@ class AtomicToolSchemaProcessor:
             if closed == '"':
                 if partial_name not in self.allowed_names:
                     return False
+                spec = self.specs_by_name.get(partial_name) or {}
+                props = list(((spec.get("parameters") or {}).get("properties") or {}).keys())
+                if props:
+                    m_key = re.search(r'"arguments"\s*:\s*\{\s*"([^"\\]*)("?)$', st)
+                    if m_key:
+                        pk, kc = m_key.group(1), m_key.group(2)
+                        if kc == '"' and pk not in props:
+                            return False
+                        if kc == "" and not any(p.startswith(pk) for p in props):
+                            return False
             else:
                 if not any(n.startswith(partial_name) for n in self.allowed_names):
                     return False

@@ -646,6 +646,61 @@ class TestThreeWayAPIServer(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_claude_agent_thinking_only_and_oversized_tools_schema(self):
+        provider = RecordingProvider([
+            '<think>Internal step only.</think>',
+            '<tool_call>{"name": "LS", "arguments": {"path": "~/Desktop", "command": "ls", "pattern": "*"}}</tool_call>',
+        ])
+        server, thread, base = _start_test_server(provider, model_id="qwen-local")
+        try:
+            tools = [
+                {"name": "LS", "description": "List directory. " * 30, "input_schema": {"type": "object", "properties": {"path": {"type": "string", "description": "verbose " * 20}}, "required": ["path"]}},
+                *[{"name": f"Extra{i}", "description": "Extra tool " * 40, "input_schema": {"type": "object", "properties": {"x": {"type": "string"}}}} for i in range(16)],
+            ]
+            s1, _, raw1 = _http_request(
+                f"{base}/v1/messages",
+                method="POST",
+                body={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 128,
+                    "stream": True,
+                    "system": "System preamble. " * 400,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "how list all directory in my Desktop"}],
+                },
+            )
+            self.assertEqual(s1, 200)
+            sse1 = _parse_sse(raw1)
+            text_deltas = [
+                json.loads(d)["delta"].get("text", "")
+                for n, d in sse1
+                if n == "content_block_delta" and json.loads(d)["delta"].get("type") == "text_delta"
+            ]
+            self.assertEqual("".join(text_deltas), "Internal step only.")
+            sys_msg = provider.calls[0][0]["content"]
+            self.assertIn("Available functions", sys_msg)
+            self.assertLess(len(sys_msg), 9000)
+
+            s2, _, raw2 = _http_request(
+                f"{base}/v1/messages",
+                method="POST",
+                body={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 128,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "list my Desktop"}],
+                },
+            )
+            self.assertEqual(s2, 200)
+            res2 = json.loads(raw2)
+            self.assertEqual(res2["stop_reason"], "tool_use")
+            self.assertEqual(res2["content"][0]["name"], "LS")
+            self.assertEqual(res2["content"][0]["input"], {"path": "~/Desktop"})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

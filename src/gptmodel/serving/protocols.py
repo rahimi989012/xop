@@ -137,23 +137,51 @@ def normalize_tool_specs(tools):
     return [t for t in normalized if t["name"]]
 
 
+def _compact_schema(params):
+    if not isinstance(params, dict):
+        return {"type": "object", "properties": {}}
+    props = params.get("properties")
+    compact_props = {}
+    if isinstance(props, dict):
+        for k, v in props.items():
+            if isinstance(v, dict):
+                item = {}
+                if "type" in v:
+                    item["type"] = v["type"]
+                if "enum" in v:
+                    item["enum"] = v["enum"]
+                compact_props[k] = item or {"type": "string"}
+            else:
+                compact_props[k] = {"type": "string"}
+    out = {"type": params.get("type", "object"), "properties": compact_props}
+    if params.get("required"):
+        out["required"] = list(params["required"])
+    return out
+
+
 def _tools_system_block(tools):
     specs = normalize_tool_specs(tools)
     if not specs:
         return ""
-    compact = len(specs) > 6
+    max_desc = 100 if len(specs) > 6 else 200
     lines = ["# Available functions (JSON):"]
     for s in specs:
-        entry = dict(s)
-        if compact and isinstance(entry.get("description"), str) and len(entry["description"]) > 160:
-            entry["description"] = entry["description"][:160].rstrip() + "..."
+        desc = s.get("description") or ""
+        if isinstance(desc, str):
+            first_line = desc.strip().splitlines()[0] if desc.strip() else ""
+            desc = first_line[:max_desc].rstrip() + ("..." if len(first_line) > max_desc else "")
+        entry = {
+            "name": s["name"],
+            "description": desc,
+            "parameters": _compact_schema(s.get("parameters")),
+        }
         lines.append(json.dumps(entry, separators=(",", ":")))
     lines.extend([
         "",
         "Tool-use rules:",
-        "- Reply normally in plain text for greetings, explanations, or general questions when no tool is strictly needed.",
-        f"- Only invoke a function when required, wrapped inside {DEFAULT_CONTROL_TOKENS.tool_call_start}{{\"name\": \"<exact_function_name>\", \"arguments\": {{...}}}}{DEFAULT_CONTROL_TOKENS.tool_call_end}.",
-        "- Use exact function names and parameter keys from above.",
+        "- If the user asks a how-to, greeting, explanation, or general question that does not ask to inspect/edit local files or run a command, reply directly in plain text WITHOUT calling any tool.",
+        f"- Only invoke a function when executing an action on the workspace is needed, wrapped inside {DEFAULT_CONTROL_TOKENS.tool_call_start}{{\"name\": \"<exact_function_name>\", \"arguments\": {{...}}}}{DEFAULT_CONTROL_TOKENS.tool_call_end}.",
+        "- Use exact function names and exact parameter keys from that function's parameters.",
     ])
     return "\n".join(lines)
 
@@ -230,6 +258,8 @@ def anthropic_to_internal(body):
     sys_txt = _flatten_text(body.get("system"))
     tools_raw = body.get("tools") if tools_enabled(body) else None
     tool_block = _tools_system_block(tools_raw)
+    if tool_block and len(sys_txt) > 3200:
+        sys_txt = sys_txt[:1600].rstrip() + "\n...\n" + sys_txt[-1200:].lstrip()
     sys_combined = "\n\n".join(p for p in (sys_txt, tool_block) if p).strip()
     if sys_combined:
         messages.append({"role": "system", "content": sys_combined})
@@ -373,16 +403,30 @@ def resolve_tool_call(raw_name, args, allowed_specs):
     spec = by_exact.get(name) or by_norm.get(_norm_key(name))
     if spec is None:
         return None, None
-    props = (spec.get("parameters") or {}).get("properties") or {}
+    params = spec.get("parameters") or {}
+    props = params.get("properties") or {}
     if props and isinstance(args, dict):
         props_norm = {_norm_key(k): k for k in props}
+        allow_extra = bool(params.get("additionalProperties", False))
         aligned = {}
+        extra = {}
         for k, v in args.items():
             if k in props:
                 aligned[k] = v
             else:
                 nk = props_norm.get(_norm_key(k))
-                aligned[nk if nk else k] = v
+                if nk:
+                    aligned[nk] = v
+                elif allow_extra:
+                    extra[k] = v
+        if allow_extra:
+            aligned.update(extra)
+        if not aligned and args:
+            req = params.get("required") or list(props.keys())
+            if req:
+                first_str = next((v for v in args.values() if isinstance(v, str) and v.strip()), None)
+                if first_str is not None:
+                    aligned[req[0]] = first_str
         args = aligned
     return {"name": spec["name"], "arguments": args}, None
 
