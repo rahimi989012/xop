@@ -67,3 +67,11 @@ class TaskMemory:
         if not d.exists():
             return []
         return sorted(p.stem for p in d.glob("*.json"))
+
+
+from .memory_ultra import (
+    CoreMemoryManager,
+    EpisodicSemanticMemory,
+    SleepTimeConsolidator,
+    TemporalMemoryGraph,
+)

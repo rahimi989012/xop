@@ -118,3 +118,40 @@ class TranscriptRenderer:
             kept.append(block)
             used += cost
         return "\n".join(reversed(kept))
+
+
+class PromptCompressor:
+    def __init__(self, target_ratio=0.6):
+        self.target_ratio = max(0.1, min(1.0, float(target_ratio)))
+
+    def _line_priority(self, line):
+        s = line.strip()
+        if not s:
+            return 0.0
+        high_markers = ("def ", "class ", "Error", "Exception", "Traceback", "assert ", "return ", "+++", "---", "@@", '{"type":', "FAIL", "PASS")
+        if any(m in s for m in high_markers):
+            return 3.0
+        unique_ratio = len(set(s)) / float(max(len(s), 1))
+        return 0.5 + unique_ratio + min(1.0, len(s) / 80.0) * 0.5
+
+    def compress(self, text, max_chars=None):
+        if not text:
+            return text
+        lines = text.splitlines()
+        if len(lines) <= 4 and (max_chars is None or len(text) <= max_chars):
+            return text
+        target_len = max_chars if max_chars is not None else int(len(text) * self.target_ratio)
+        if len(text) <= target_len:
+            return text
+
+        scored = [(self._line_priority(ln), idx, ln) for idx, ln in enumerate(lines)]
+        scored.sort(key=lambda x: x[0], reverse=True)
+        chosen = []
+        used = 0
+        for _, idx, ln in scored:
+            cost = len(ln) + 1
+            if used + cost <= target_len or not chosen:
+                chosen.append((idx, ln))
+                used += cost
+        chosen.sort(key=lambda x: x[0])
+        return "\n".join(ln for _, ln in chosen)

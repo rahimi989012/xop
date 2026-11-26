@@ -93,6 +93,7 @@ from .sampling import (
 from .tokenizer import QwenTokenizer, Tokenizer, format_chat, write_corpus_from_ultrachat
 from .train import (
     build_optimizer_and_scheduler,
+    compute_loss,
     evaluate,
     fit,
     resolve_amp,
@@ -104,5 +105,39 @@ from .nsa import NativeSparseAttention, InfiniAttention
 from .layer_arch import CrossLayerAttention, CrossLayerAttentionManager, YoCoDecoderStack, YoCoCrossAttention
 from .kv_compression import PyramidKVCacheManager, KIVIQuantizedKVCache, SnapKVEvictor
 from .mxfp4 import quantize_to_mxfp4, dequantize_mxfp4, MXFP4Linear, quantize_model_mxfp4, HybridPrecisionPipeline
-from .speculative_tree import Eagle2DraftHead, DynamicTreeDraftEngine, generate_eagle2_speculative
+from .speculative_tree import Eagle2DraftHead, DynamicTreeDraftEngine, generate_eagle2_speculative, Eagle3DraftHead, generate_eagle3_speculative
 from .flash_decode import flash_decode_chunked, ChunkedPrefillScheduler, generate_chunked_prefill
+from .architectures_2026 import (
+    DeepGEMMMoEAdapter,
+    DeepSeekSparseAttention,
+    EngramMemoryLayer,
+    GatedDeltaNetBlock,
+    LightningIndexer,
+    MixtureOfRecursionsBlock,
+    TitansNeuralMemory,
+    TokenMergeLayer,
+    attn_kernel_forward,
+    mla_absorbed_forward,
+)
+from .kv_ultra_2026 import (
+    DMCAccumulator,
+    ExpectedAttentionEvictor,
+    FlexPrefillAttention,
+    LMCacheTieredStore,
+    MInferencePrefill,
+    MiniCacheManager,
+    PagedEvictionManager,
+    QuestPageSelector,
+    RingAttentionContext,
+    ShadowKVCacheManager,
+)
+from .quant_rotation import QuaRotLinear, SpinQuantCalibrator, fwht, quantize_model_quarot
+from .fused_kernels import LigerFusedCrossEntropy, chunked_linear_cross_entropy, fused_rms_norm, fused_swiglu
+from .decoders_2026 import (
+    CUDAGraphDecoder,
+    StaticKVCache,
+    generate_jacobi,
+    generate_lookahead,
+    generate_magicdec,
+    jacobi_forcing_loss,
+)

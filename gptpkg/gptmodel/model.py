@@ -47,6 +47,18 @@ class RotaryEmbedding:
 
         self.inv_freq = inv_freq
         self.cache = {}
+        self._prewarm_device = None
+        self._prewarm_len = 0
+        self._prewarm_cos = None
+        self._prewarm_sin = None
+
+    def prewarm(self, max_len, device):
+        cos, sin = self.get_cos_sin(max_len, device)
+        self._prewarm_device = device
+        self._prewarm_len = max_len
+        self._prewarm_cos = cos
+        self._prewarm_sin = sin
+        return cos, sin
 
     def get_cos_sin(self, seq_len, device):
         key = (seq_len, device)
@@ -63,6 +75,8 @@ class RotaryEmbedding:
         return cos, sin
 
     def lookup(self, position_ids):
+        if self._prewarm_cos is not None and self._prewarm_cos.device == position_ids.device:
+            return self._prewarm_cos[position_ids], self._prewarm_sin[position_ids]
         max_pos = int(position_ids.max().item()) + 1
         cos, sin = self.get_cos_sin(max_pos, position_ids.device)
         return cos[position_ids], sin[position_ids]
@@ -118,6 +132,10 @@ class MultiHeadSelfAttention(nn.Module):
         attn_out_bias=False,
         rope_base=10000,
         rope_interleaved=True,
+        attn_backend="sdpa",
+        use_dmc=False,
+        quest_budget=None,
+        flex_prefill=False,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -132,6 +150,10 @@ class MultiHeadSelfAttention(nn.Module):
         self.duo_heads_mask = duo_heads_mask
         self.duo_window_size = duo_window_size
         self.qk_norm = qk_norm
+        self.attn_backend = attn_backend
+        self.use_dmc = use_dmc
+        self.quest_budget = quest_budget
+        self.flex_prefill = flex_prefill
 
         assert self.head_dim * heads == embed_size
         assert self.heads % self.kv_heads == 0
@@ -145,8 +167,23 @@ class MultiHeadSelfAttention(nn.Module):
         if qk_norm:
             self.q_norm = nn.RMSNorm(self.head_dim)
             self.k_norm = nn.RMSNorm(self.head_dim)
+        if use_dmc:
+            from .kv_ultra_2026 import DMCAccumulator
+            self.dmc = DMCAccumulator(embed_size, self.kv_heads)
+        else:
+            self.dmc = None
+        if quest_budget is not None:
+            from .kv_ultra_2026 import QuestPageSelector
+            self.quest_selector = QuestPageSelector(page_size=16, token_budget=quest_budget)
+        else:
+            self.quest_selector = None
+        if flex_prefill:
+            from .kv_ultra_2026 import FlexPrefillAttention
+            self.flex_attn = FlexPrefillAttention()
+        else:
+            self.flex_attn = None
 
-    def forward(self, x, mask=None, past_key=None, past_value=None, is_causal=False, position_ids=None):
+    def forward(self, x, mask=None, past_key=None, past_value=None, is_causal=False, position_ids=None, cache_position=None):
         N, seq_len, _ = x.shape
         q = self.queries(x).view(N, seq_len, self.heads, self.head_dim).transpose(1, 2)
         k = self.keys(x).view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
@@ -162,6 +199,7 @@ class MultiHeadSelfAttention(nn.Module):
 
         if position_ids is not None:
             cos_q, sin_q = self.rope.lookup(position_ids)
+            past_len = 0 if past_key is None else past_key.size(2)
         else:
             past_len = 0 if past_key is None else past_key.size(2)
             total_len = past_len + seq_len
@@ -172,9 +210,16 @@ class MultiHeadSelfAttention(nn.Module):
         q = self.rope.apply_rotary(q, cos_q, sin_q)
         k = self.rope.apply_rotary(k, cos_q, sin_q)
 
-        if past_key is not None:
-            k = torch.cat([past_key, k], dim=2)
-            v = torch.cat([past_value, v], dim=2)
+        if cache_position is not None and past_key is not None:
+            past_key.index_copy_(2, cache_position, k)
+            past_value.index_copy_(2, cache_position, v)
+            k, v = past_key, past_value
+        elif past_key is not None:
+            if self.dmc is not None:
+                k, v, _ = self.dmc(x, past_key, past_value, k, v)
+            else:
+                k = torch.cat([past_key, k], dim=2)
+                v = torch.cat([past_value, v], dim=2)
             if self.window_size is not None:
                 budget = self.sink_tokens + self.window_size
                 if k.size(2) > budget:
@@ -214,7 +259,12 @@ class MultiHeadSelfAttention(nn.Module):
         k_expanded = k.repeat_interleave(self.num_groups, dim=1)
         v_expanded = v.repeat_interleave(self.num_groups, dim=1)
 
-        if self.attn_logit_softcapping is not None:
+        if self.quest_selector is not None and past_key is not None and seq_len == 1 and mask is None:
+            k_expanded, v_expanded = self.quest_selector.select_kv(q, k_expanded, v_expanded)
+
+        if self.flex_attn is not None and past_key is None and seq_len > 32 and mask is None:
+            out = self.flex_attn(q, k_expanded, v_expanded)
+        elif self.attn_logit_softcapping is not None:
             scores = torch.matmul(q, k_expanded.transpose(-2, -1)) / math.sqrt(self.head_dim)
             scores = self.attn_logit_softcapping * torch.tanh(scores / self.attn_logit_softcapping)
             if mask is not None:
@@ -229,6 +279,14 @@ class MultiHeadSelfAttention(nn.Module):
             if self.training:
                 probs = F.dropout(probs, p=0.1)
             out = torch.matmul(probs, v_expanded)
+        elif self.attn_backend != "sdpa":
+            from .architectures_2026 import attn_kernel_forward
+            out = attn_kernel_forward(
+                q, k_expanded, v_expanded, mask=mask,
+                dropout_p=(0.1 if self.training else 0.0),
+                is_causal=(is_causal and mask is None and past_key is None),
+                backend=self.attn_backend,
+            )
         elif self.use_flashinfer and flashinfer is not None and q.is_cuda and mask is None:
             out = F.scaled_dot_product_attention(
                 q, k_expanded, v_expanded, attn_mask=mask,
@@ -261,6 +319,7 @@ class MultiHeadLatentAttention(nn.Module):
         rope_scaling=None,
         qk_clip=None,
         attn_logit_softcapping=None,
+        absorb_weights=False,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -273,6 +332,7 @@ class MultiHeadLatentAttention(nn.Module):
         self.v_head_dim = v_head_dim or self.head_dim
         self.qk_clip = qk_clip
         self.attn_logit_softcapping = attn_logit_softcapping
+        self.absorb_weights = absorb_weights
 
         self.wq_a = nn.Linear(embed_size, self.q_lora_rank, bias=False)
         self.q_norm = nn.RMSNorm(self.q_lora_rank)
@@ -286,6 +346,12 @@ class MultiHeadLatentAttention(nn.Module):
         self.rope = RotaryEmbedding(self.qk_rope_head_dim, scaling_factor=rope_scaling_factor, rope_scaling=rope_scaling)
 
     def forward(self, x, mask=None, past_key=None, past_value=None, is_causal=False, position_ids=None):
+        if self.absorb_weights:
+            from .architectures_2026 import mla_absorbed_forward
+            return mla_absorbed_forward(
+                self, x, mask=mask, past_key=past_key, past_value=past_value,
+                is_causal=is_causal, position_ids=position_ids
+            )
         N, seq_len, _ = x.shape
 
         q_comp = self.q_norm(self.wq_a(x))
@@ -474,9 +540,17 @@ class GPTBlock(nn.Module):
         attn_out_bias=False,
         rope_base=10000,
         rope_interleaved=True,
+        attn_backend="sdpa",
+        use_dmc=False,
+        quest_budget=None,
+        flex_prefill=False,
+        absorb_mla=False,
+        use_deepgemm_moe=False,
+        mor_recursions=1,
     ):
         super().__init__()
         self.layer_type = layer_type
+        self.mor_recursions = mor_recursions
         if layer_type == "mla":
             self.self_attention = MultiHeadLatentAttention(
                 embed_size,
@@ -485,6 +559,7 @@ class GPTBlock(nn.Module):
                 rope_scaling=rope_scaling,
                 qk_clip=qk_clip,
                 attn_logit_softcapping=attn_logit_softcapping,
+                absorb_weights=absorb_mla,
             )
         elif layer_type == "ssm":
             self.self_attention = Mamba2Block(embed_size)
@@ -494,6 +569,15 @@ class GPTBlock(nn.Module):
         elif layer_type == "infini":
             from .nsa import InfiniAttention
             self.self_attention = InfiniAttention(embed_size, heads)
+        elif layer_type == "deltanet":
+            from .architectures_2026 import GatedDeltaNetBlock
+            self.self_attention = GatedDeltaNetBlock(embed_size, heads)
+        elif layer_type == "dsa":
+            from .architectures_2026 import DeepSeekSparseAttention
+            self.self_attention = DeepSeekSparseAttention(embed_size, heads)
+        elif layer_type == "titans":
+            from .architectures_2026 import TitansNeuralMemory
+            self.self_attention = TitansNeuralMemory(embed_size)
         else:
             self.self_attention = MultiHeadSelfAttention(
                 embed_size,
@@ -513,16 +597,28 @@ class GPTBlock(nn.Module):
                 attn_out_bias=attn_out_bias,
                 rope_base=rope_base,
                 rope_interleaved=rope_interleaved,
+                attn_backend=attn_backend,
+                use_dmc=use_dmc,
+                quest_budget=quest_budget,
+                flex_prefill=flex_prefill,
             )
 
         self.norm1 = nn.RMSNorm(embed_size)
         hidden_dim = intermediate_size if intermediate_size is not None else int(8 * embed_size / 3)
 
-        self.use_moe = use_moe or use_deepseek_moe
+        self.use_moe = use_moe or use_deepseek_moe or use_deepgemm_moe
         self.num_experts = num_experts
         self.moe_top_k = moe_top_k
 
-        if use_deepseek_moe:
+        if use_deepgemm_moe:
+            from .architectures_2026 import DeepGEMMMoEAdapter
+            self.feed_forward = DeepGEMMMoEAdapter(
+                embed_size,
+                hidden_dim,
+                num_experts=num_experts,
+                top_k=moe_top_k,
+            )
+        elif use_deepseek_moe:
             from .moe import DeepSeekMoE
             self.feed_forward = DeepSeekMoE(
                 embed_size,
@@ -546,14 +642,30 @@ class GPTBlock(nn.Module):
 
         self.norm2 = nn.RMSNorm(embed_size)
         self.dropout = nn.Dropout(dropout)
+        if mor_recursions > 1:
+            self.mor_router = nn.Linear(embed_size, 1, bias=True)
+            self.mor_step_embed = nn.Embedding(mor_recursions, embed_size)
+        else:
+            self.mor_router = None
+            self.mor_step_embed = None
 
-    def forward(self, x, mask=None, past_key=None, past_value=None, position_ids=None, is_causal=True):
+    def _single_step(self, x, mask=None, past_key=None, past_value=None, position_ids=None, is_causal=True, cache_position=None):
         if self.layer_type == "nsa":
             past_kv = (past_key, past_value) if past_key is not None else None
             attn, (new_key, new_value) = self.self_attention(self.norm1(x), mask=mask, past_kv=past_kv)
         elif self.layer_type == "infini":
             past_mem = (past_key, past_value) if past_key is not None else None
             attn, (new_key, new_value) = self.self_attention(self.norm1(x), memory=past_mem)
+        elif isinstance(self.self_attention, MultiHeadSelfAttention):
+            attn, new_key, new_value = self.self_attention(
+                self.norm1(x),
+                mask,
+                past_key,
+                past_value,
+                is_causal=is_causal,
+                position_ids=position_ids,
+                cache_position=cache_position,
+            )
         else:
             attn, new_key, new_value = self.self_attention(
                 self.norm1(x),
@@ -567,6 +679,22 @@ class GPTBlock(nn.Module):
         ff = self.feed_forward(self.norm2(x))
         x = x + self.dropout(ff)
         return x, new_key, new_value
+
+    def forward(self, x, mask=None, past_key=None, past_value=None, position_ids=None, is_causal=True, cache_position=None):
+        if self.mor_recursions <= 1 or self.mor_router is None:
+            return self._single_step(x, mask=mask, past_key=past_key, past_value=past_value, position_ids=position_ids, is_causal=is_causal, cache_position=cache_position)
+
+        out = x
+        new_key, new_value = past_key, past_value
+        for r in range(self.mor_recursions):
+            step_vec = self.mor_step_embed(torch.tensor(r, device=x.device)).view(1, 1, x.size(-1))
+            halt_prob = torch.sigmoid(self.mor_router(out))
+            step_out, new_key, new_value = self._single_step(
+                out + step_vec, mask=mask, past_key=past_key, past_value=past_value,
+                position_ids=position_ids, is_causal=is_causal, cache_position=cache_position
+            )
+            out = halt_prob * out + (1.0 - halt_prob) * step_out
+        return out, new_key, new_value
 
 
 class GPT(nn.Module):
@@ -609,6 +737,16 @@ class GPT(nn.Module):
         rope_base=10000,
         rope_interleaved=True,
         scale_embeddings=True,
+        attn_backend="sdpa",
+        use_dmc=False,
+        quest_budget=None,
+        flex_prefill=False,
+        absorb_mla=False,
+        use_deepgemm_moe=False,
+        mor_recursions=1,
+        use_engram=False,
+        engram_table_size=65536,
+        token_merge_ratio=0.0,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -624,8 +762,19 @@ class GPT(nn.Module):
         self.duo_heads_mask = duo_heads_mask
         self.duo_window_size = duo_window_size
         self.scale_embeddings = scale_embeddings
+        self.token_merge_ratio = token_merge_ratio
 
         self.token_embedding = nn.Embedding(vocab_size, embed_size, padding_idx=pad_id)
+        if use_engram:
+            from .architectures_2026 import EngramMemoryLayer
+            self.engram = EngramMemoryLayer(embed_size, table_size=engram_table_size)
+        else:
+            self.engram = None
+        if token_merge_ratio > 0.0:
+            from .architectures_2026 import TokenMergeLayer
+            self.token_merger = TokenMergeLayer(ratio=token_merge_ratio)
+        else:
+            self.token_merger = None
 
         blocks = []
         for i in range(num_layers):
@@ -662,6 +811,13 @@ class GPT(nn.Module):
                     attn_out_bias=attn_out_bias,
                     rope_base=rope_base,
                     rope_interleaved=rope_interleaved,
+                    attn_backend=attn_backend,
+                    use_dmc=use_dmc,
+                    quest_budget=quest_budget,
+                    flex_prefill=flex_prefill,
+                    absorb_mla=absorb_mla,
+                    use_deepgemm_moe=use_deepgemm_moe,
+                    mor_recursions=mor_recursions,
                 )
             )
         self.blocks = nn.ModuleList(blocks)
@@ -705,28 +861,46 @@ class GPT(nn.Module):
             return torch.tensor(0.0)
         return torch.stack(losses).mean()
 
-    def forward(self, input_ids, past_keys=None, past_values=None, position_ids=None, document_ids=None, return_mtp=False, is_causal=None):
+    def forward(
+        self,
+        input_ids,
+        past_keys=None,
+        past_values=None,
+        position_ids=None,
+        document_ids=None,
+        return_mtp=False,
+        is_causal=None,
+        mask=None,
+        cache_position=None,
+        return_hidden_layers=False,
+        return_hidden_states=False,
+    ):
         seq_len = input_ids.size(1)
         past_len = 0 if past_keys is None else past_keys[0].size(2 if past_keys[0].dim() == 4 else 1)
 
-        if past_len + seq_len > self.max_length:
+        if cache_position is None and past_len + seq_len > self.max_length:
             raise ValueError("Sequence too long")
 
         effective_causal = self.causal if is_causal is None else is_causal
 
-        mask = (
-            self.make_causal_mask(input_ids, self.window_size, self.sink_tokens, document_ids, is_causal=effective_causal)
-            if past_keys is None
-            else None
-        )
+        if mask is None:
+            mask = (
+                self.make_causal_mask(input_ids, self.window_size, self.sink_tokens, document_ids, is_causal=effective_causal)
+                if past_keys is None
+                else None
+            )
 
         tok_emb = self.token_embedding(input_ids)
         if self.scale_embeddings:
             tok_emb = tok_emb * math.sqrt(self.embed_size)
         x = self.dropout(tok_emb)
+        if self.engram is not None:
+            x = self.engram(x, input_ids=input_ids)
 
         new_keys = []
         new_values = []
+        hidden_layers = [] if return_hidden_layers else None
+        merge_layer_idx = len(self.blocks) // 2
 
         for i, block in enumerate(self.blocks):
             past_key = None if past_keys is None else past_keys[i]
@@ -737,15 +911,31 @@ class GPT(nn.Module):
                     block, x, mask, past_key, past_value, position_ids, effective_causal, use_reentrant=False
                 )
             else:
-                x, k, v = block(x, mask, past_key, past_value, position_ids, is_causal=effective_causal)
+                x, k, v = block(
+                    x, mask, past_key, past_value, position_ids,
+                    is_causal=effective_causal, cache_position=cache_position
+                )
 
+            if self.token_merger is not None and i == merge_layer_idx and past_keys is None:
+                x, position_ids = self.token_merger(x, position_ids=position_ids)
+                if mask is not None and x.size(1) != mask.size(-1):
+                    mask = None
+
+            if hidden_layers is not None:
+                hidden_layers.append(x)
             new_keys.append(k)
             new_values.append(v)
 
         x = self.norm(x)
+        if return_hidden_states and not return_mtp:
+            return None, new_keys, new_values, x
+
         logits = self.fc_out(x)
         if self.final_logit_softcapping is not None:
             logits = self.final_logit_softcapping * torch.tanh(logits / self.final_logit_softcapping)
+
+        if return_hidden_layers and not return_mtp:
+            return logits, new_keys, new_values, hidden_layers
 
         if return_mtp and hasattr(self, "mtp_blocks") and len(self.mtp_blocks) > 0:
             tok_emb = self.token_embedding(input_ids) * math.sqrt(self.embed_size)
@@ -812,6 +1002,16 @@ def build_model(
     rope_base=10000,
     rope_interleaved=True,
     scale_embeddings=True,
+    attn_backend="sdpa",
+    use_dmc=False,
+    quest_budget=None,
+    flex_prefill=False,
+    absorb_mla=False,
+    use_deepgemm_moe=False,
+    mor_recursions=1,
+    use_engram=False,
+    engram_table_size=65536,
+    token_merge_ratio=0.0,
     device="cpu",
 ):
     if kv_heads is None or kv_heads > heads:
@@ -854,6 +1054,16 @@ def build_model(
         rope_base=rope_base,
         rope_interleaved=rope_interleaved,
         scale_embeddings=scale_embeddings,
+        attn_backend=attn_backend,
+        use_dmc=use_dmc,
+        quest_budget=quest_budget,
+        flex_prefill=flex_prefill,
+        absorb_mla=absorb_mla,
+        use_deepgemm_moe=use_deepgemm_moe,
+        mor_recursions=mor_recursions,
+        use_engram=use_engram,
+        engram_table_size=engram_table_size,
+        token_merge_ratio=token_merge_ratio,
     )
     model.apply(initialize_weights)
     model.fc_out.weight = model.token_embedding.weight

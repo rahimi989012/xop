@@ -1,0 +1,14 @@
+{
+  "device": "cuda",
+  "chunked_ce_peak_mb": 1083.46,
+  "full_ce_peak_mb": 1208.13,
+  "ce_vram_saved_mb": 124.67,
+  "quarot_4bit_compression_x": 2.42,
+  "eager_32tok_tps": 99.2,
+  "cuda_graph_32tok_tps": 1315.8,
+  "cuda_graph_captured": true,
+  "shadowkv_gpu_reduction_x": 7.53,
+  "quest_active_kv_ratio": 0.125,
+  "expected_attn_kv_reduction_x": 8.0,
+  "deltanet_state_bytes": 16384
+}

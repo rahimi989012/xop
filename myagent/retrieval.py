@@ -14,6 +14,8 @@ class CodeGraphRetriever:
         self.avg_dl = 0.0
         self.symbols = {}
         self.call_graph = defaultdict(set)
+        self.reverse_graph = defaultdict(set)
+        self.file_symbols = defaultdict(set)
         self.k1 = 1.5
         self.b = 0.75
         self.index()
@@ -30,11 +32,20 @@ class CodeGraphRetriever:
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     self.symbols[node.name] = {"path": rel, "line": node.lineno}
+                    self.file_symbols[rel].add(node.name)
                     for sub in ast.walk(node):
-                        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
-                            self.call_graph[node.name].add(sub.func.id)
+                        if isinstance(sub, ast.Call):
+                            callee = None
+                            if isinstance(sub.func, ast.Name):
+                                callee = sub.func.id
+                            elif isinstance(sub.func, ast.Attribute):
+                                callee = sub.func.attr
+                            if callee:
+                                self.call_graph[node.name].add(callee)
+                                self.reverse_graph[callee].add(node.name)
                 elif isinstance(node, ast.ClassDef):
                     self.symbols[node.name] = {"path": rel, "line": node.lineno}
+                    self.file_symbols[rel].add(node.name)
         except Exception:
             pass
 
@@ -44,6 +55,8 @@ class CodeGraphRetriever:
         self.doc_freqs = Counter()
         self.symbols = {}
         self.call_graph = defaultdict(set)
+        self.reverse_graph = defaultdict(set)
+        self.file_symbols = defaultdict(set)
 
         ignored = {".git", ".venv", "__pycache__", ".ruff_cache", "node_modules"}
         total_len = 0
@@ -83,7 +96,87 @@ class CodeGraphRetriever:
             return 0.0
         return dot / (norm_q * norm_d)
 
-    def query(self, query_text, top_k=5):
+    def ppr_search(self, query_text, top_k=5, damping=0.85, iters=15):
+        if not self.docs:
+            return []
+        q_tokens = self._tokenize(query_text)
+        if not q_tokens:
+            return []
+
+        nodes = set(self.symbols.keys())
+        for src, dsts in self.call_graph.items():
+            nodes.add(src)
+            nodes.update(dsts)
+        nodes.update(d["path"] for d in self.docs)
+        if not nodes:
+            return self.query(query_text, top_k=top_k, use_ppr=False)
+
+        adj = defaultdict(set)
+        for src, dsts in self.call_graph.items():
+            for dst in dsts:
+                adj[src].add(dst)
+                adj[dst].add(src)
+        for path, syms in self.file_symbols.items():
+            for s in syms:
+                adj[path].add(s)
+                adj[s].add(path)
+
+        seed = {}
+        q_set = set(q_tokens)
+        for sym in self.symbols:
+            if sym.lower() in q_set or any(qt in sym.lower() for qt in q_set):
+                seed[sym] = seed.get(sym, 0.0) + 1.0
+        for i, doc in enumerate(self.docs):
+            overlap = len(q_set & set(self.doc_tokens[i]))
+            if overlap > 0:
+                seed[doc["path"]] = seed.get(doc["path"], 0.0) + float(overlap)
+
+        if not seed:
+            return self.query(query_text, top_k=top_k, use_ppr=False)
+
+        total_seed = sum(seed.values())
+        personal = {k: v / total_seed for k, v in seed.items()}
+        ranks = dict(personal)
+
+        for _ in range(iters):
+            nxt = {k: (1.0 - damping) * personal.get(k, 0.0) for k in nodes}
+            for u, rank_u in ranks.items():
+                nbrs = adj.get(u)
+                if not nbrs:
+                    continue
+                share = damping * rank_u / float(len(nbrs))
+                for v in nbrs:
+                    nxt[v] = nxt.get(v, 0.0) + share
+            ranks = nxt
+
+        doc_map = {d["path"]: d for d in self.docs}
+        ranked_docs = []
+        for path, doc in doc_map.items():
+            score = ranks.get(path, 0.0)
+            for s in self.file_symbols.get(path, ()):
+                score += ranks.get(s, 0.0)
+            if score > 0:
+                ranked_docs.append((score, doc))
+        ranked_docs.sort(key=lambda x: x[0], reverse=True)
+
+        results = []
+        for sc, doc in ranked_docs[:top_k]:
+            matched_symbols = [
+                {"symbol": s, "line": self.symbols[s]["line"], "calls": list(self.call_graph.get(s, []))}
+                for s in sorted(self.file_symbols.get(doc["path"], ()))[:5]
+                if s in self.symbols
+            ]
+            results.append({
+                "path": doc["path"],
+                "score": round(sc, 4),
+                "symbols": matched_symbols,
+                "preview": doc["text"][:300].strip(),
+            })
+        return results
+
+    def query(self, query_text, top_k=5, use_ppr=False):
+        if use_ppr:
+            return self.ppr_search(query_text, top_k=top_k)
         if not self.docs:
             return []
         q_tokens = self._tokenize(query_text)
@@ -128,4 +221,7 @@ class CodeGraphRetriever:
                 "preview": doc["text"][:300].strip(),
             })
         return results
+
+
+HippoRAGRetriever = CodeGraphRetriever
 

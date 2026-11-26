@@ -609,19 +609,21 @@ class AstRefactorTool(Tool):
 
 class CodeIndexTool(Tool):
     name = "search_code_graph"
-    description = "Hybrid BM25 + dense AST code search and call-graph connection lookup"
+    description = "Hybrid BM25 + dense AST code search and HippoRAG Personalized PageRank graph lookup"
     read_only = True
     input_schema = {
         "type": "object",
         "properties": {
             "query": {"type": "string"},
             "top_k": {"type": "integer"},
+            "use_ppr": {"type": "boolean"},
         },
         "required": ["query"],
     }
 
-    def __init__(self, workspace):
+    def __init__(self, workspace, use_ppr=False):
         self.workspace = workspace
+        self.default_use_ppr = use_ppr
         self._retriever = None
 
     def _get_retriever(self):
@@ -630,12 +632,75 @@ class CodeIndexTool(Tool):
             self._retriever = CodeGraphRetriever(self.workspace)
         return self._retriever
 
-    def execute(self, query, top_k=5):
+    def execute(self, query, top_k=5, use_ppr=None):
         retriever = self._get_retriever()
-        return retriever.query(query, top_k=top_k)
+        flag = self.default_use_ppr if use_ppr is None else use_ppr
+        return retriever.query(query, top_k=top_k, use_ppr=flag)
 
 
-def default_tools(workspace, sandbox=None, approval=None, file_tracker=None, todos=None):
+class CoreMemoryEditTool(Tool):
+    name = "core_memory_edit"
+    description = "Edit or append persistent working-context memory blocks (project/scratchpad)"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string"},
+            "content": {"type": "string"},
+            "mode": {"type": "string", "enum": ["replace", "append"]},
+        },
+        "required": ["label", "content"],
+    }
+
+    def __init__(self, memory_manager):
+        self.memory_manager = memory_manager
+
+    def execute(self, label, content, mode="replace"):
+        return self.memory_manager.edit_block(label, content, mode=mode)
+
+
+class ArchivalMemoryInsertTool(Tool):
+    name = "archival_memory_insert"
+    description = "Store a long-term semantic/episodic note into archival memory"
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "content": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["content"],
+    }
+
+    def __init__(self, memory_manager):
+        self.memory_manager = memory_manager
+
+    def execute(self, content, tags=None):
+        return self.memory_manager.archival_insert(content, tags=tags)
+
+
+class ArchivalMemorySearchTool(Tool):
+    name = "archival_memory_search"
+    description = "Search persistent archival memory notes with associative link expansion"
+    read_only = True
+    input_schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "top_k": {"type": "integer"}},
+        "required": ["query"],
+    }
+
+    def __init__(self, memory_manager):
+        self.memory_manager = memory_manager
+
+    def execute(self, query, top_k=5):
+        return self.memory_manager.archival_search(query, top_k=top_k)
+
+
+def register_memory_tools(registry, memory_manager):
+    registry.register(CoreMemoryEditTool(memory_manager))
+    registry.register(ArchivalMemoryInsertTool(memory_manager))
+    registry.register(ArchivalMemorySearchTool(memory_manager))
+
+
+def default_tools(workspace, sandbox=None, approval=None, file_tracker=None, todos=None, memory_manager=None, use_ppr=False):
     registry = ToolRegistry()
     for cls in [ReadFileTool, WriteFileTool, EditFileTool, MultiEditTool]:
         registry.register(cls(workspace, file_tracker=file_tracker))
@@ -646,7 +711,9 @@ def default_tools(workspace, sandbox=None, approval=None, file_tracker=None, tod
     registry.register(GitTool(workspace, approval=approval))
     registry.register(LspTool(workspace))
     registry.register(AstRefactorTool(workspace, file_tracker=file_tracker))
-    registry.register(CodeIndexTool(workspace))
+    registry.register(CodeIndexTool(workspace, use_ppr=use_ppr))
     if todos is not None:
         registry.register(TodoTool(todos))
+    if memory_manager is not None:
+        register_memory_tools(registry, memory_manager)
     return registry

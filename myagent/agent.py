@@ -2,8 +2,15 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .context import TranscriptRenderer
-from .memory import ProjectMemory, TaskMemory
+from .context import PromptCompressor, TranscriptRenderer
+from .memory import (
+    CoreMemoryManager,
+    EpisodicSemanticMemory,
+    ProjectMemory,
+    SleepTimeConsolidator,
+    TaskMemory,
+    TemporalMemoryGraph,
+)
 from .parsing import extract_action
 from .runlog import RunLogger
 from .state import TaskState
@@ -63,7 +70,9 @@ class CodingAgent:
         approval=None, sandbox=None, verify_command=None, max_verify_retries=2,
         renderer=None, log_path=None, system_prompt=SYSTEM_PROMPT,
         require_read_before_write=False, parallel_tools=True,
-        constrain_decisions=False,
+        constrain_decisions=False, use_memory_systems=False,
+        core_memory=None, temporal_graph=None, episodic_memory=None,
+        prompt_compressor=None, sleep_consolidator=None, use_ppr=False,
     ):
         self.workspace = Path(workspace).resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -72,9 +81,18 @@ class CodingAgent:
         self.sandbox = sandbox
         self.file_tracker = FileTracker(enforce=require_read_before_write)
         self.todos = []
+        self.core_memory = core_memory if core_memory is not None else (CoreMemoryManager(self.workspace) if use_memory_systems else None)
+        self.temporal_graph = temporal_graph if temporal_graph is not None else (TemporalMemoryGraph(self.workspace) if use_memory_systems else None)
+        self.episodic_memory = episodic_memory if episodic_memory is not None else (EpisodicSemanticMemory(self.workspace) if use_memory_systems else None)
+        self.prompt_compressor = prompt_compressor if prompt_compressor is not None else (PromptCompressor() if use_memory_systems else None)
+        self.sleep_consolidator = sleep_consolidator if sleep_consolidator is not None else (
+            SleepTimeConsolidator(self.workspace, episodic_memory=self.episodic_memory, temporal_graph=self.temporal_graph)
+            if use_memory_systems else None
+        )
         self.tools = tools or default_tools(
             self.workspace, sandbox=sandbox, approval=approval,
             file_tracker=self.file_tracker, todos=self.todos,
+            memory_manager=self.core_memory, use_ppr=use_ppr,
         )
         self.max_iterations = max_iterations
         self.max_repeat = max_repeat
@@ -118,9 +136,23 @@ class CodingAgent:
         prefix = f"{self.system_prompt}\n\n" if self.system_prompt else ""
         if self.project_memory is not None and self.project_memory.exists():
             prefix += f"Project instructions (AGENTS.md):\n{self.project_memory.read()}\n\n"
+        if self.core_memory is not None:
+            core_txt = self.core_memory.render()
+            if core_txt:
+                prefix += f"Working core memory:\n{core_txt}\n\n"
+        if self.temporal_graph is not None:
+            tg_txt = self.temporal_graph.render_summary(query_text=task, limit=8)
+            if tg_txt:
+                prefix += f"Verified workspace facts:\n{tg_txt}\n\n"
+        if self.episodic_memory is not None:
+            notes = self.episodic_memory.search(task, top_k=3)
+            if notes:
+                prefix += "Relevant past episodes:\n" + "\n".join(f"- {n['content']}" for n in notes) + "\n\n"
         if self.skill_loader is not None:
             for skill in self.skill_loader.relevant(task):
                 prefix += f"Relevant skill - {skill.name}:\n{skill.instructions}\n\n"
+        if self.prompt_compressor is not None and len(prefix) > 8000:
+            prefix = self.prompt_compressor.compress(prefix, max_chars=8000) + "\n\n"
         self._static_cache[task] = prefix
         return prefix
 
@@ -370,6 +402,8 @@ class CodingAgent:
             task_memory.save(state)
         if self.logger:
             self.logger.finish(state)
+        if self.sleep_consolidator is not None:
+            self.sleep_consolidator.consolidate_async(state)
 
         yield {"type": "done", "state": state}
 

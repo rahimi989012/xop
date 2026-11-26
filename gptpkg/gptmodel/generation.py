@@ -612,3 +612,13 @@ def speculative_chat(
         min_p=min_p,
         repetition_penalty=repetition_penalty
     )
+
+
+from .decoders_2026 import (
+    CUDAGraphDecoder,
+    StaticKVCache,
+    generate_jacobi,
+    generate_lookahead,
+    generate_magicdec,
+    jacobi_forcing_loss,
+)
