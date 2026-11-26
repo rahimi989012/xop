@@ -1,0 +1,111 @@
+import json
+
+import torch
+from safetensors.torch import load_model, safe_open, save_model
+
+from .model import GPT
+
+
+def model_config_dict(model, extra=None):
+    attn0 = model.blocks[0].self_attention
+    ff0 = model.blocks[0].feed_forward
+    config = {
+        "vocab_size": model.token_embedding.num_embeddings,
+        "pad_id": model.pad_id,
+        "embed_size": model.embed_size,
+        "num_layers": len(model.blocks),
+        "heads": getattr(attn0, "heads", 8),
+        "kv_heads": getattr(attn0, "kv_heads", getattr(attn0, "heads", 8)),
+        "dropout": model.blocks[0].dropout.p,
+        "max_length": model.max_length,
+        "use_checkpointing": model.use_checkpointing,
+        "rope_scaling_factor": attn0.rope.scaling_factor if hasattr(attn0, "rope") else 1.0,
+        "rope_scaling": getattr(model, "rope_scaling", None),
+        "window_size": model.window_size,
+        "sink_tokens": model.sink_tokens,
+        "use_moe": model.blocks[0].use_moe,
+        "num_experts": model.blocks[0].num_experts,
+        "moe_top_k": model.blocks[0].moe_top_k,
+        "qkv_bias": (attn0.queries.bias is not None) if hasattr(attn0, "queries") else False,
+        "attn_out_bias": (attn0.fc_out.bias is not None) if hasattr(attn0, "fc_out") else False,
+        "qk_norm": getattr(attn0, "qk_norm", True),
+        "intermediate_size": ff0.w1.out_features if hasattr(ff0, "w1") else None,
+        "rope_base": attn0.rope.base if hasattr(attn0, "rope") else 10000,
+        "rope_interleaved": attn0.rope.interleaved if hasattr(attn0, "rope") else True,
+        "scale_embeddings": getattr(model, "scale_embeddings", True),
+    }
+
+    if extra:
+        config.update(extra)
+
+    return config
+
+
+def _build_from_config(config):
+    return GPT(
+        vocab_size=config["vocab_size"],
+        pad_id=config["pad_id"],
+        embed_size=config["embed_size"],
+        num_layers=config["num_layers"],
+        heads=config["heads"],
+        kv_heads=config.get("kv_heads"),
+        dropout=config["dropout"],
+        max_length=config["max_length"],
+        use_checkpointing=config.get("use_checkpointing", False),
+        rope_scaling_factor=config.get("rope_scaling_factor", 1.0),
+        rope_scaling=config.get("rope_scaling"),
+        window_size=config.get("window_size"),
+        sink_tokens=config.get("sink_tokens", 0),
+        use_moe=config.get("use_moe", False),
+        num_experts=config.get("num_experts", 4),
+        moe_top_k=config.get("moe_top_k", 2),
+        qkv_bias=config.get("qkv_bias", False),
+        attn_out_bias=config.get("attn_out_bias", False),
+        qk_norm=config.get("qk_norm", True),
+        intermediate_size=config.get("intermediate_size"),
+        rope_base=config.get("rope_base", 10000),
+        rope_interleaved=config.get("rope_interleaved", True),
+        scale_embeddings=config.get("scale_embeddings", True),
+    )
+
+
+def save_checkpoint(model, path, extra=None):
+    config = model_config_dict(model, extra)
+
+    torch.save({**config, "model_state_dict": model.state_dict()}, path)
+
+
+def load_gpt_model(path, device):
+    checkpoint = torch.load(path, map_location="cpu")
+
+    loaded_model = _build_from_config(checkpoint)
+
+    sd = checkpoint["model_state_dict"]
+    emb_w = sd.get("token_embedding.weight")
+    if emb_w is not None and emb_w.dtype != loaded_model.token_embedding.weight.dtype:
+        loaded_model = loaded_model.to(dtype=emb_w.dtype)
+
+    loaded_model.load_state_dict(sd)
+
+    loaded_model.fc_out.weight = loaded_model.token_embedding.weight
+
+    return loaded_model.to(device).eval()
+
+
+def save_model_safetensors(model, path, extra=None):
+    config = model_config_dict(model, extra)
+
+    save_model(model, path, metadata={"config": json.dumps(config)})
+
+
+def load_gpt_model_safetensors(path, device):
+    with safe_open(path, framework="pt") as f:
+        config = json.loads(f.metadata()["config"])
+
+    loaded_model = _build_from_config(config)
+
+    loaded_model.fc_out.weight = loaded_model.token_embedding.weight
+
+    load_model(loaded_model, path)
+
+    return loaded_model.to(device).eval()

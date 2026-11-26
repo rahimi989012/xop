@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gptmodel"
+version = "0.2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "safetensors>=0.4",
+    "tokenizers>=0.20",
+]
+
+[project.scripts]
+gptmodel-serve = "gptmodel.serving.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
