@@ -2,8 +2,10 @@ import torch
 import torch.nn.functional as F
 
 from .sampling import (
+    apply_no_repeat_ngram,
     apply_repetition_penalty,
     apply_sampling,
+    has_repeat_cycle,
     min_p_filtering,
     top_k_filtering,
     top_p_filtering,
@@ -32,7 +34,9 @@ def generate(
     min_p=None,
     repetition_penalty=1.2,
     stop_ids=None,
-    logits_processor=None
+    logits_processor=None,
+    no_repeat_ngram_size=0,
+    repeat_cycle_limit=0,
 ):
     device = prompt_ids.device
 
@@ -50,7 +54,8 @@ def generate(
 
         step_logits = next_logits.clone()
 
-        step_logits[:, tokenizer.pad_id] = -float("inf")
+        if tokenizer.pad_id not in stop:
+            step_logits[:, tokenizer.pad_id] = -float("inf")
 
         step_logits = apply_repetition_penalty(
             step_logits,
@@ -59,6 +64,9 @@ def generate(
             else torch.zeros((1, 0), dtype=torch.long, device=device),
             repetition_penalty
         )
+
+        if no_repeat_ngram_size:
+            step_logits = apply_no_repeat_ngram(step_logits, generated, ngram_size=no_repeat_ngram_size)
 
         if logits_processor is not None:
             step_logits = logits_processor(generated, step_logits)
@@ -71,6 +79,12 @@ def generate(
             break
 
         generated.append(token_id)
+
+        if repeat_cycle_limit:
+            period = has_repeat_cycle(generated, min_period=2, max_period=24, min_repeats=repeat_cycle_limit)
+            if period:
+                generated = generated[:-period]
+                break
 
         logits, past_keys, past_values = model(
             token,
@@ -180,7 +194,9 @@ def generate_stream(
     min_p=None,
     repetition_penalty=1.2,
     stop_ids=None,
-    logits_processor=None
+    logits_processor=None,
+    no_repeat_ngram_size=0,
+    repeat_cycle_limit=0,
 ):
     device = prompt_ids.device
 
@@ -193,23 +209,31 @@ def generate_stream(
     next_logits = logits[:, -1, :]
 
     generated = torch.zeros((1, 0), dtype=torch.long, device=device)
+    gen_list = []
 
     for _ in range(max_new_tokens):
 
         step_logits = next_logits.clone()
 
-        step_logits[:, tokenizer.pad_id] = -float("inf")
+        if tokenizer.pad_id not in stop:
+            step_logits[:, tokenizer.pad_id] = -float("inf")
 
         step_logits = apply_repetition_penalty(step_logits, generated, repetition_penalty)
 
+        step_logits = apply_no_repeat_ngram(step_logits, gen_list, ngram_size=no_repeat_ngram_size)
+
         if logits_processor is not None:
-            step_logits = logits_processor(generated.tolist()[0], step_logits)
+            step_logits = logits_processor(gen_list, step_logits)
 
         token = apply_sampling(step_logits, temperature, top_k, top_p, min_p)
 
         token_id = token.item()
 
         if token_id in stop:
+            break
+
+        gen_list.append(token_id)
+        if repeat_cycle_limit and has_repeat_cycle(gen_list, min_period=2, max_period=24, min_repeats=repeat_cycle_limit):
             break
 
         yield token_id
@@ -238,6 +262,8 @@ def generate_events(
     repetition_penalty=1.2,
     stop_ids=None,
     logits_processor=None,
+    no_repeat_ngram_size=0,
+    repeat_cycle_limit=0,
 ):
     control_map = {}
     for attr, name in (
@@ -264,6 +290,8 @@ def generate_events(
         repetition_penalty=repetition_penalty,
         stop_ids=stop_ids,
         logits_processor=logits_processor,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+        repeat_cycle_limit=repeat_cycle_limit,
     ):
         cname = control_map.get(int(tok_id))
         if cname is not None:

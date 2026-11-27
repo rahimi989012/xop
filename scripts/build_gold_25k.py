@@ -9,6 +9,51 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from gptmodel.data_sources import synthetic_tool_conversations
+from gptmodel.serving.protocols import parse_model_output
+from gptmodel.tokenization.control_tokens import DEFAULT_CONTROL_TOKENS
+
+
+def _fmt_think(text):
+    return f"{DEFAULT_CONTROL_TOKENS.think_start}\n{text.strip()}\n{DEFAULT_CONTROL_TOKENS.think_end}"
+
+
+def _fmt_tool_call(name, arguments):
+    payload = json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False)
+    return f"{DEFAULT_CONTROL_TOKENS.tool_call_start}\n{payload}\n{DEFAULT_CONTROL_TOKENS.tool_call_end}"
+
+
+def _fmt_tool_response(content):
+    return f"{DEFAULT_CONTROL_TOKENS.tool_response_start}\n{content}\n{DEFAULT_CONTROL_TOKENS.tool_response_end}"
+
+
+def normalize_atomic_messages(messages):
+    out = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = str(m.get("content") or "")
+        if role == "assistant":
+            parsed = parse_model_output(content, has_tools=True)
+            parts = []
+            if parsed["thinking"]:
+                parts.append(_fmt_think(parsed["thinking"]))
+            for tc in parsed["tool_calls"]:
+                parts.append(_fmt_tool_call(tc["name"], tc["arguments"]))
+            if parsed["text"]:
+                text = parsed["text"]
+                try:
+                    obj = json.loads(text)
+                    if isinstance(obj, dict) and obj.get("type") == "final" and isinstance(obj.get("content"), str):
+                        text = obj["content"]
+                except Exception:
+                    pass
+                parts.append(text)
+            normalized = "\n".join(parts) if parts else content
+            out.append({"role": "assistant", "content": normalized})
+        elif role == "tool" or (role == "user" and out and DEFAULT_CONTROL_TOKENS.tool_call_start in out[-1]["content"]):
+            out.append({"role": "tool", "content": _fmt_tool_response(content)})
+        else:
+            out.append({"role": role, "content": content})
+    return out
 
 OUTPUT_DIR = Path("data")
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -46,7 +91,7 @@ def fetch_swe_gym_lite(target_count=3000):
                                 },
                                 {
                                     "role": "assistant",
-                                    "content": f"<think>\nAnalyze the problem statement in {repo}. Locate the buggy lines and craft a targeted unified diff patch.\n</think>\n```diff\n{patch}\n```"
+                                    "content": _fmt_think(f"Analyze the problem statement in {repo}. Locate the buggy lines and craft a targeted unified diff patch.") + f"\n```diff\n{patch}\n```"
                                 }
                             ]
                         })
@@ -83,7 +128,7 @@ def fetch_swe_gym_lite(target_count=3000):
                     },
                     {
                         "role": "assistant",
-                        "content": f"<think>\n1. Trace the stack to {mod}.\n2. Problem: {title}.\n3. Solution: {reason}.\n4. Ensure no regression.\n</think>\n```diff\n--- a/{mod}\n+++ b/{mod}\n@@ -15,4 +15,6 @@\n+{fix_code}\n```"
+                        "content": _fmt_think(f"1. Trace the stack to {mod}.\n2. Problem: {title}.\n3. Solution: {reason}.\n4. Ensure no regression.") + f"\n```diff\n--- a/{mod}\n+++ b/{mod}\n@@ -15,4 +15,6 @@\n+{fix_code}\n```"
                     }
                 ]
             })
@@ -112,13 +157,13 @@ def fetch_opencode_reasoning(target_count=8000):
                     q = (row.get("question") or "").strip()
                     r1 = (row.get("r1_generation") or "").strip()
                     sol = (row.get("solution") or "").strip()
-                    content = r1 if r1 else (f"<think>\nReasoning through solution.\n</think>\n{sol}" if sol else "")
+                    content = r1 if r1 else (_fmt_think("Reasoning through solution.") + f"\n{sol}" if sol else "")
                     if q and content:
                         samples.append({
-                            "messages": [
+                            "messages": normalize_atomic_messages([
                                 {"role": "user", "content": q},
                                 {"role": "assistant", "content": content}
-                            ]
+                            ])
                         })
                         if len(samples) >= target_count:
                             break
@@ -147,7 +192,7 @@ def fetch_opencode_reasoning(target_count=8000):
             samples.append({
                 "messages": [
                     {"role": "user", "content": f"Write an efficient Python solution for: {desc}."},
-                    {"role": "assistant", "content": f"<think>\n1. Understand the problem constraint: {desc}.\n2. Time complexity target: optimal time and auxiliary space.\n3. Identify edge cases: empty input, singleton values, negative keys.\n4. Design data structure and algorithms.\n5. Walk through a trace with test inputs.\n</think>\n```python\n{code_snip}\n```\n"}
+                    {"role": "assistant", "content": _fmt_think(f"1. Understand the problem constraint: {desc}.\n2. Time complexity target: optimal time and auxiliary space.\n3. Identify edge cases: empty input, singleton values, negative keys.\n4. Design data structure and algorithms.\n5. Walk through a trace with test inputs.") + f"\n```python\n{code_snip}\n```\n"}
                 ]
             })
 
@@ -178,16 +223,15 @@ def build_terminal_commands(target_count=4000):
                 },
                 {
                     "role": "assistant",
-                    "content": f"<think>\nTo {task.lower()}, the standard command is `{cmd}`. Execute via run_command.\n</think>\n"
-                               + json.dumps({"type": "tool", "tool": "run_command", "arguments": {"command": cmd}})
+                    "content": _fmt_think(f"To {task.lower()}, the standard command is `{cmd}`.") + "\n" + _fmt_tool_call("run_command", {"command": cmd})
                 },
                 {
-                    "role": "user",
-                    "content": output
+                    "role": "tool",
+                    "content": _fmt_tool_response(output)
                 },
                 {
                     "role": "assistant",
-                    "content": json.dumps({"type": "final", "content": f"Command executed successfully:\n```\n{output}\n```"})
+                    "content": f"Command executed successfully:\n```\n{output}\n```"
                 }
             ]
         })
@@ -210,7 +254,7 @@ def build_function_calling(target_count=5000):
                     obj = json.loads(line)
                     msgs = obj.get("messages", [])
                     if len(msgs) >= 2 and any("arguments" in m.get("content", "") or "tool" in m.get("content", "") for m in msgs):
-                        samples.append(obj)
+                        samples.append({"messages": normalize_atomic_messages(msgs)})
                 except Exception:
                     pass
 
@@ -234,7 +278,7 @@ def build_function_calling(target_count=5000):
                     },
                     {
                         "role": "assistant",
-                        "content": json.dumps({"name": fn_name, "arguments": args})
+                        "content": _fmt_tool_call(fn_name, args)
                     }
                 ]
             })
@@ -244,7 +288,8 @@ def build_function_calling(target_count=5000):
 
 def build_agent_tool_trajectories(target_count=5000):
     print(f"Generating {target_count} custom agent tool trajectories with 8 tools...")
-    convs = synthetic_tool_conversations(n=target_count, seed=1337)
+    raw_convs = synthetic_tool_conversations(n=target_count, seed=1337)
+    convs = [{"messages": normalize_atomic_messages(c["messages"])} for c in raw_convs]
     print(f"Total Agent Trajectory samples: {len(convs)}")
     return convs
 

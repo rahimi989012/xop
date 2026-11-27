@@ -5,8 +5,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import torch
 from gptmodel.sampling import (
+    apply_no_repeat_ngram,
     apply_repetition_penalty,
     apply_sampling,
+    has_repeat_cycle,
     min_p_filtering,
     top_k_filtering,
     top_p_filtering,
@@ -72,6 +74,17 @@ def test_apply_sampling_min_p_wired_through():
         assert token.item() == 0
 
 
+def test_no_repeat_ngram_and_repeat_cycle_guard():
+    logits = torch.tensor([[1.0, 9.0, 2.0, 3.0]])
+    seq = [5, 6, 7, 1, 8, 5, 6, 7]
+    masked = apply_no_repeat_ngram(logits, seq, ngram_size=4)
+    assert masked[0, 1].item() == float("-inf")
+    assert masked[0, 2].item() == 2.0
+
+    assert has_repeat_cycle([1, 2, 3, 2, 3, 2, 3], min_period=2, max_period=8, min_repeats=3) == 2
+    assert has_repeat_cycle([1, 2, 3, 4, 5, 6], min_period=2, max_period=8, min_repeats=3) == 0
+
+
 if __name__ == "__main__":
     test_top_k_filtering_keeps_exactly_k()
     test_top_k_filtering_none_is_noop()
@@ -81,4 +94,5 @@ if __name__ == "__main__":
     test_repetition_penalty_noop_at_1()
     test_apply_sampling_temperature_zero_is_greedy()
     test_apply_sampling_min_p_wired_through()
+    test_no_repeat_ngram_and_repeat_cycle_guard()
     print("all tests passed")

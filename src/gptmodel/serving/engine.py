@@ -43,7 +43,7 @@ class ModelEngine(BaseModelBackend):
         tokenizer_path=None,
         device=None,
         max_new_tokens=512,
-        context_length=8192,
+        context_length=4096,
         temperature=0.2,
         top_k=50,
         top_p=0.9,
@@ -73,8 +73,12 @@ class ModelEngine(BaseModelBackend):
             else:
                 self.model = load_gpt_model(str(checkpoint_path), self.device)
 
-        if context_length and getattr(self.model, "max_length", 0) < int(context_length):
-            self.model.max_length = int(context_length)
+        trained_ctx = getattr(self.model, "max_length", 0)
+        if context_length:
+            if trained_ctx and trained_ctx > 0:
+                self.model.max_length = min(int(context_length), int(trained_ctx))
+            else:
+                self.model.max_length = int(context_length)
 
         self.max_new_tokens = int(max_new_tokens)
         self.sampling_kwargs = {
@@ -119,6 +123,18 @@ class ModelEngine(BaseModelBackend):
             return torch.tensor([ids], dtype=torch.long, device=self.device)
         return build_prompt(self.tokenizer, self._render(messages), self.device)
 
+    def _trim_messages_to_budget(self, messages, eff_max):
+        max_ctx = getattr(self.model, "max_length", None)
+        if not max_ctx or max_ctx <= 0 or len(messages) <= 1:
+            return messages
+        reserve = min(int(eff_max), max(64, int(max_ctx) // 4))
+        max_prompt = max(32, int(max_ctx) - reserve)
+        trimmed = [dict(m) for m in messages]
+        has_sys = bool(trimmed and trimmed[0].get("role") == "system")
+        while len(trimmed) > (2 if has_sys else 1) and self.count_tokens(trimmed) > max_prompt:
+            trimmed.pop(1 if has_sys else 0)
+        return trimmed
+
     def _fit_prompt_and_budget(self, prompt_ids, eff_max):
         import torch
 
@@ -157,7 +173,8 @@ class ModelEngine(BaseModelBackend):
         eff_temp = self.sampling_kwargs["temperature"] if temperature is None else float(temperature)
         eff_top_p = self.sampling_kwargs["top_p"] if top_p is None else float(top_p)
         req_max = self.max_new_tokens if max_tokens is None else int(max_tokens)
-        prompt_ids, gen_max = self._fit_prompt_and_budget(self._encode_messages(messages), req_max)
+        trimmed = self._trim_messages_to_budget(messages, req_max)
+        prompt_ids, gen_max = self._fit_prompt_and_budget(self._encode_messages(trimmed), req_max)
         proc = self._processor_for_tools(tool_specs)
         gen_ids = generate(
             self.model,
@@ -171,6 +188,8 @@ class ModelEngine(BaseModelBackend):
             repetition_penalty=self.sampling_kwargs["repetition_penalty"],
             stop_ids=self.stop_ids,
             logits_processor=proc,
+            no_repeat_ngram_size=8,
+            repeat_cycle_limit=3,
         )
         text = self.tokenizer.decode(gen_ids, skip_special=True)
         if stop:
@@ -183,7 +202,8 @@ class ModelEngine(BaseModelBackend):
         eff_temp = self.sampling_kwargs["temperature"] if temperature is None else float(temperature)
         eff_top_p = self.sampling_kwargs["top_p"] if top_p is None else float(top_p)
         req_max = self.max_new_tokens if max_tokens is None else int(max_tokens)
-        prompt_ids, gen_max = self._fit_prompt_and_budget(self._encode_messages(messages), req_max)
+        trimmed = self._trim_messages_to_budget(messages, req_max)
+        prompt_ids, gen_max = self._fit_prompt_and_budget(self._encode_messages(trimmed), req_max)
         proc = self._processor_for_tools(tool_specs)
         gen = generate_events(
             self.model,
@@ -197,6 +217,8 @@ class ModelEngine(BaseModelBackend):
             repetition_penalty=self.sampling_kwargs["repetition_penalty"],
             stop_ids=self.stop_ids,
             logits_processor=proc,
+            no_repeat_ngram_size=8,
+            repeat_cycle_limit=3,
         )
         acc_ids = []
         prev_text = ""

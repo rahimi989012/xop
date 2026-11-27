@@ -57,9 +57,9 @@ def _http_request(url, method="GET", body=None, headers=None):
     req = Request(url, data=data, method=method, headers=hdrs)
     try:
         with urlopen(req, timeout=10) as resp:
-            return resp.status, dict(resp.headers), resp.read().decode("utf-8")
+            return resp.status, resp.headers, resp.read().decode("utf-8")
     except HTTPError as err:
-        return err.code, dict(err.headers), err.read().decode("utf-8")
+        return err.code, err.headers, err.read().decode("utf-8")
 
 
 def _parse_sse(raw):
@@ -700,6 +700,346 @@ class TestThreeWayAPIServer(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_official_openai_and_anthropic_sdks(self):
+        import anthropic
+        import openai
+
+        provider = RecordingProvider([
+            "Hello from Chat SDK.",
+            "Streamed chat delta.",
+            '<tool_call>{"name": "LS", "arguments": {"path": "C:\\\\Users\\\\Desktop"}}</tool_call>',
+            "Responses API reply.",
+            "Streamed responses text.",
+            '<think>Inspecting first.</think>\n<tool_call>{"name": "LS", "arguments": {"path": "D:\\\\"}}</tool_call>',
+            "<think>Thinking stream.</think>\nFinal streamed answer.",
+        ])
+        server, thread, base = _start_test_server(provider, api_key="secret-sdk", model_id="qwen-sdk")
+        try:
+            oai = openai.OpenAI(base_url=f"{base}/v1", api_key="secret-sdk")
+
+            chat_res = oai.chat.completions.create(
+                model="qwen-sdk",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            self.assertEqual(chat_res.choices[0].message.content, "Hello from Chat SDK.")
+
+            stream_chunks = list(oai.chat.completions.create(
+                model="qwen-sdk",
+                messages=[{"role": "user", "content": "stream"}],
+                stream=True,
+                stream_options={"include_usage": True},
+            ))
+            stream_text = "".join(c.choices[0].delta.content or "" for c in stream_chunks if c.choices)
+            self.assertEqual(stream_text, "Streamed chat delta.")
+            self.assertIsNotNone(stream_chunks[-1].usage)
+
+            oai_tools = [{"type": "function", "function": {"name": "LS", "description": "List", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+            tc_chunks = list(oai.chat.completions.create(
+                model="qwen-sdk",
+                messages=[{"role": "user", "content": "list desktop"}],
+                tools=oai_tools,
+                stream=True,
+            ))
+            fn_names = [
+                tc.function.name
+                for ch in tc_chunks
+                for c in ch.choices
+                for tc in (c.delta.tool_calls or [])
+                if tc.function and tc.function.name
+            ]
+            fn_args = "".join(
+                tc.function.arguments or ""
+                for ch in tc_chunks
+                for c in ch.choices
+                for tc in (c.delta.tool_calls or [])
+                if tc.function
+            )
+            self.assertEqual(fn_names, ["LS"])
+            self.assertEqual(json.loads(fn_args), {"path": "C:\\Users\\Desktop"})
+
+            resp = oai.responses.create(model="qwen-sdk", input="hello")
+            self.assertEqual(resp.output_text, "Responses API reply.")
+
+            ev_types = []
+            resp_stream = oai.responses.create(model="qwen-sdk", input="stream", stream=True)
+            for ev in resp_stream:
+                ev_types.append(ev.type)
+            self.assertIn("response.completed", ev_types)
+
+            ant_client = anthropic.Anthropic(base_url=base, api_key="secret-sdk")
+            ant_tools = [{"name": "LS", "description": "List", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}]
+            tok_count = ant_client.messages.count_tokens(
+                model="claude-sonnet-4-5",
+                messages=[{"role": "user", "content": "hello world"}],
+            )
+            self.assertGreater(tok_count.input_tokens, 0)
+
+            msg = ant_client.messages.create(
+                model="claude-sonnet-4-5",
+                max_tokens=128,
+                tools=ant_tools,
+                messages=[{"role": "user", "content": "inspect"}],
+            )
+            self.assertEqual(msg.stop_reason, "tool_use")
+            self.assertEqual([b.type for b in msg.content], ["thinking", "tool_use"])
+            self.assertEqual(msg.content[1].input, {"path": "D:\\"})
+
+            with ant_client.messages.stream(
+                model="claude-sonnet-4-5",
+                max_tokens=128,
+                messages=[{"role": "user", "content": "stream"}],
+            ) as stream:
+                streamed_txt = "".join(stream.text_stream)
+                final_msg = stream.get_final_message()
+            self.assertEqual(streamed_txt, "Final streamed answer.")
+            self.assertEqual(final_msg.stop_reason, "end_turn")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_functioncall_single_quotes_and_truncated_plan_mode(self):
+        provider = RecordingProvider([
+            '<functioncall> {"name": "Write", "arguments": \'{"file_path": "app.py", "content": "from flask import Flask\\napp = Flask(__name__)"}\'} <|endoftext|>',
+            '<functioncall> {"name": "Write", "arguments": \'{"file_path": "app.py", "content": "ok"}\'} <|endoftext|>',
+            '<functioncall> {"name": "EnterPlanMode",',
+            '<tool_call> {"name": "Bash",',
+            '<think>Need python version.</think>\n{"name": "Bash", "arguments": {"command": "py --version"}}',
+        ])
+        server, thread, base = _start_test_server(provider, model_id="qwen-fc")
+        try:
+            tools = [
+                {"name": "Write", "description": "Write file", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["file_path", "content"]}},
+                {"name": "Bash", "description": "Run bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
+                {"name": "EnterPlanMode", "description": "Plan mode", "input_schema": {"type": "object", "properties": {}}},
+            ]
+            s1, _, raw1 = _http_request(
+                f"{base}/v1/messages",
+                method="POST",
+                body={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 128,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "Write hello world api in python flask and test and run that"}],
+                },
+            )
+            self.assertEqual(s1, 200)
+            res1 = json.loads(raw1)
+            self.assertEqual(res1["stop_reason"], "tool_use")
+            self.assertEqual(res1["content"][0]["name"], "Write")
+            self.assertEqual(res1["content"][0]["input"]["file_path"], "app.py")
+
+            s2, _, raw2 = _http_request(
+                f"{base}/v1/messages",
+                method="POST",
+                body={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 128,
+                    "stream": True,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "Write hello world api in python flask"}],
+                },
+            )
+            self.assertEqual(s2, 200)
+            sse2 = _parse_sse(raw2)
+            text2 = "".join(
+                json.loads(d)["delta"].get("text", "")
+                for n, d in sse2
+                if n == "content_block_delta" and json.loads(d)["delta"].get("type") == "text_delta"
+            )
+            self.assertEqual(text2, "")
+            tu2 = [
+                json.loads(d)["content_block"]
+                for n, d in sse2
+                if n == "content_block_start" and json.loads(d)["content_block"].get("type") == "tool_use"
+            ]
+            self.assertEqual(len(tu2), 1)
+            self.assertEqual(tu2[0]["name"], "Write")
+
+            s3, _, raw3 = _http_request(
+                f"{base}/v1/messages",
+                method="POST",
+                body={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 128,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "Write hello world api"}],
+                },
+            )
+            self.assertEqual(s3, 200)
+            res3 = json.loads(raw3)
+            self.assertEqual(res3["stop_reason"], "tool_use")
+            self.assertEqual(res3["content"][0]["name"], "EnterPlanMode")
+            self.assertEqual(res3["content"][0]["input"], {})
+
+            s4, _, raw4 = _http_request(
+                f"{base}/v1/messages",
+                method="POST",
+                body={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 128,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "run tests"}],
+                },
+            )
+            self.assertEqual(s4, 200)
+            res4 = json.loads(raw4)
+            self.assertNotIn('"name":', json.dumps(res4))
+
+            s5, _, raw5 = _http_request(
+                f"{base}/v1/messages",
+                method="POST",
+                body={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 128,
+                    "stream": True,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "check python"}],
+                },
+            )
+            self.assertEqual(s5, 200)
+            sse5 = _parse_sse(raw5)
+            text5 = "".join(
+                json.loads(d)["delta"].get("text", "")
+                for n, d in sse5
+                if n == "content_block_delta" and json.loads(d)["delta"].get("type") == "text_delta"
+            )
+            self.assertEqual(text5, "")
+            tu5 = [
+                json.loads(d)["content_block"]
+                for n, d in sse5
+                if n == "content_block_start" and json.loads(d)["content_block"].get("type") == "tool_use"
+            ]
+            self.assertEqual(len(tu5), 1)
+            self.assertEqual(tu5[0]["name"], "Bash")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_canonical_openai_mode_and_litellm_gateway(self):
+        import os
+        from fastapi.testclient import TestClient
+        from gptmodel.serving import write_litellm_config
+
+        os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+        os.environ["LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY"] = "true"
+        import litellm
+        litellm.use_chat_completions_url_for_anthropic_messages = True
+        from litellm.proxy import proxy_server
+
+        provider = RecordingProvider([
+            '<|think|>Need directory listing.</|think|>\n<tool_call>{"name": "LS", "arguments": {"path": "D:\\\\"}}</tool_call>',
+            "Hello from OpenAI engine.",
+            "Responses gateway reply.",
+            '<tool_call>{"name": "LS", "arguments": {"path": "C:\\\\"}}</tool_call>',
+        ])
+        server = create_api_server(provider, host="127.0.0.1", port=0, model_id="qwen-canon", api_mode="openai")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        base = f"http://{host}:{port}"
+        try:
+            s_h, _, raw_h = _http_request(f"{base}/health")
+            self.assertEqual(s_h, 200)
+            self.assertEqual(json.loads(raw_h)["apis"], ["chat_completions", "responses"])
+
+            s_m, _, _ = _http_request(
+                f"{base}/v1/messages",
+                method="POST",
+                body={"model": "claude-sonnet-4-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            self.assertIn(s_m, (404, 405))
+
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = str(Path(td) / "litellm.yaml")
+                write_litellm_config(cfg_path, f"{base}/v1", model_id="qwen-canon")
+                os.environ["CONFIG_FILE_PATH"] = cfg_path
+                with TestClient(proxy_server.app) as client:
+                    ant_tools = [{"name": "LS", "description": "List", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}]
+                    r_ant = client.post(
+                        "/v1/messages",
+                        json={"model": "claude-sonnet-4-5", "max_tokens": 64, "tools": ant_tools, "messages": [{"role": "user", "content": "list D"}]},
+                    )
+                    self.assertEqual(r_ant.status_code, 200)
+                    d_ant = r_ant.json()
+                    self.assertEqual(d_ant["stop_reason"], "tool_use")
+                    tu = [b for b in d_ant["content"] if b.get("type") == "tool_use"]
+                    self.assertEqual(tu[0]["name"], "LS")
+                    self.assertEqual(tu[0]["input"], {"path": "D:\\"})
+
+                    r_oai = client.post(
+                        "/v1/chat/completions",
+                        json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(r_oai.status_code, 200)
+                    self.assertEqual(r_oai.json()["choices"][0]["message"]["content"], "Hello from OpenAI engine.")
+
+                    r_rsp = client.post(
+                        "/v1/responses",
+                        json={"model": "gpt-4o", "input": "hi"},
+                    )
+                    self.assertEqual(r_rsp.status_code, 200)
+                    self.assertIn("Responses gateway reply.", json.dumps(r_rsp.json()))
+
+                    r_gem = client.post(
+                        "/v1beta/models/gemini-2.5-flash:generateContent",
+                        json={
+                            "tools": [{"functionDeclarations": [{"name": "LS", "description": "List", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]}],
+                            "contents": [{"role": "user", "parts": [{"text": "list C"}]}],
+                        },
+                    )
+                    self.assertEqual(r_gem.status_code, 200)
+                    parts = r_gem.json()["candidates"][0]["content"]["parts"]
+                    fcs = [p["functionCall"] for p in parts if "functionCall" in p]
+                    self.assertEqual(fcs[0]["name"], "LS")
+                    self.assertEqual(fcs[0]["args"], {"path": "C:\\"})
+        finally:
+            os.environ.pop("CONFIG_FILE_PATH", None)
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_system_reminder_stripping_and_context_trimming(self):
+        from gptmodel.core.model import GPT
+        from gptmodel.serving.protocols import anthropic_to_internal, openai_chat_to_internal
+        from gptmodel.tokenization import QwenTokenizer
+
+        huge_skills = "<system-reminder>\nThe following skills are available for use with the Skill tool:\n" + ("update-config before/after X " * 120) + "\n</system-reminder>"
+        ant_msgs = anthropic_to_internal({
+            "system": "Header instruction. " * 200,
+            "tools": [{"name": "LS", "description": "List", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "List files and directories in Desktop"}, {"type": "text", "text": huge_skills}]}],
+        })
+        self.assertNotIn("skills are available", ant_msgs[1]["content"].lower())
+        self.assertIn("List files and directories in Desktop", ant_msgs[1]["content"])
+
+        oai_msgs = openai_chat_to_internal({
+            "tools": [{"type": "function", "function": {"name": "LS", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}],
+            "messages": [
+                {"role": "system", "content": "Huge system rules. " * 250},
+                {"role": "user", "content": "List files and directories in Desktop\n" + huge_skills},
+            ],
+        })
+        self.assertLess(len(oai_msgs[0]["content"]), 3200)
+        self.assertNotIn("skills are available", oai_msgs[1]["content"].lower())
+        self.assertIn("List files and directories in Desktop", oai_msgs[1]["content"])
+
+        qwen_dir = ROOT / "checkpoints" / "qwen2.5_coder_1.5b"
+        if qwen_dir.is_dir():
+            qtok = QwenTokenizer.load(str(qwen_dir))
+            model = GPT(vocab_size=qtok.vocab_size, pad_id=qtok.pad_id, embed_size=32, num_layers=1, heads=2, kv_heads=1, max_length=64, use_moe=False)
+            eng = ModelEngine(model=model, tokenizer=qtok, device="cpu", max_new_tokens=4, context_length=8192)
+            self.assertEqual(eng.model.max_length, 64)
+            trimmed = eng._trim_messages_to_budget([
+                {"role": "system", "content": "System tools"},
+                {"role": "user", "content": "old turn " * 40},
+                {"role": "assistant", "content": "old reply " * 40},
+                {"role": "user", "content": "List files and directories in Desktop"},
+            ], eff_max=16)
+            self.assertEqual(trimmed[0]["role"], "system")
+            self.assertEqual(trimmed[-1]["content"], "List files and directories in Desktop")
 
 
 if __name__ == "__main__":

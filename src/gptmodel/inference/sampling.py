@@ -152,6 +152,41 @@ def apply_repetition_penalty(
     )
 
 
+def apply_no_repeat_ngram(logits, generated_seq, ngram_size=8):
+    if not ngram_size or ngram_size < 2:
+        return logits
+    seq = generated_seq.tolist()[0] if isinstance(generated_seq, torch.Tensor) else list(generated_seq)
+    prefix_len = ngram_size - 1
+    if len(seq) < prefix_len:
+        return logits
+    tail = tuple(seq[-prefix_len:])
+    banned = set()
+    limit = len(seq) - ngram_size + 1
+    for i in range(limit):
+        if tuple(seq[i:i + prefix_len]) == tail:
+            banned.add(int(seq[i + prefix_len]))
+    if not banned:
+        return logits
+    out = logits.clone()
+    for tid in banned:
+        if 0 <= tid < out.size(-1):
+            out[:, tid] = float("-inf")
+    if not torch.isfinite(out).any():
+        return logits
+    return out
+
+
+def has_repeat_cycle(generated_seq, min_period=2, max_period=24, min_repeats=3):
+    seq = generated_seq.tolist()[0] if isinstance(generated_seq, torch.Tensor) else list(generated_seq)
+    n = len(seq)
+    for period in range(min_period, min(max_period, n // min_repeats) + 1):
+        span = period * min_repeats
+        chunk = seq[n - period:]
+        if seq[n - span:n] == chunk * min_repeats:
+            return period
+    return 0
+
+
 
 def apply_sampling(
     logits,

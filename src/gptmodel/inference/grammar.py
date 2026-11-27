@@ -1,5 +1,7 @@
 import json
 import re
+import llguidance
+import llguidance.torch
 import torch
 
 
@@ -159,6 +161,42 @@ def _json_prefix_ok(s):
     return True
 
 
+_LLG_TOKENIZER_CACHE = {}
+
+
+def _get_llg_tokenizer(tokenizer):
+    eos_id = int(getattr(tokenizer, "eos_id", 151645))
+    rust_tok = getattr(tokenizer, "_tok", None)
+    if rust_tok is None:
+        return None
+    tok_json = rust_tok.to_str()
+    key = (len(tok_json), hash(tok_json), eos_id)
+    cached = _LLG_TOKENIZER_CACHE.get(key)
+    if cached is None:
+        cached = llguidance.LLTokenizer(tok_json, eos_token=eos_id)
+        _LLG_TOKENIZER_CACHE[key] = cached
+    return cached
+
+
+def _clean_json_schema(schema):
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    allowed = ("type", "properties", "required", "items", "enum", "const", "additionalProperties", "anyOf", "oneOf")
+    out = {}
+    for k in allowed:
+        if k in schema:
+            v = schema[k]
+            if k == "properties" and isinstance(v, dict):
+                out[k] = {pk: _clean_json_schema(pv) if isinstance(pv, dict) else {"type": "string"} for pk, pv in v.items()}
+            elif k == "items" and isinstance(v, dict):
+                out[k] = _clean_json_schema(v)
+            else:
+                out[k] = v
+    if "type" not in out and "anyOf" not in out and "oneOf" not in out and "const" not in out:
+        out["type"] = "object"
+    return out
+
+
 class AtomicToolSchemaProcessor:
     def __init__(self, tokenizer, tool_specs=None, top_k_candidates=128):
         self.tokenizer = tokenizer
@@ -166,10 +204,54 @@ class AtomicToolSchemaProcessor:
         self.specs_by_name = {s["name"]: s for s in self.specs if s.get("name")}
         self.allowed_names = list(self.specs_by_name.keys())
         self.top_k_candidates = top_k_candidates
+        ctrl = getattr(tokenizer, "control", None)
+        self.tool_start_str = getattr(ctrl, "tool_call_start", "<tool_call>")
+        self.tool_end_str = getattr(ctrl, "tool_call_end", "</tool_call>")
         self.tool_start_id = getattr(tokenizer, "tool_call_start_id", 151657)
         self.tool_end_id = getattr(tokenizer, "tool_call_end_id", 151658)
         self.eos_id = getattr(tokenizer, "eos_id", 151645)
         self._tok_str = {}
+        self._llg_tok = _get_llg_tokenizer(tokenizer)
+        self._grammar = self._build_llg_grammar() if self._llg_tok is not None and self.specs else None
+        self._matcher = None
+        self._bitmask = None
+        self._consumed = []
+        self._broken = False
+
+    def _build_llg_grammar(self):
+        branches = []
+        for s in self.specs:
+            name = s.get("name")
+            if not name:
+                continue
+            params = _clean_json_schema(s.get("parameters"))
+            branches.append({
+                "type": "object",
+                "properties": {
+                    "name": {"const": name},
+                    "arguments": params,
+                },
+                "required": ["name", "arguments"],
+                "additionalProperties": False,
+            })
+        if not branches:
+            return None
+        schema = branches[0] if len(branches) == 1 else {"anyOf": branches}
+        return llguidance.StructTag.to_grammar([
+            llguidance.StructTag(
+                trigger=self.tool_start_str,
+                begin=self.tool_start_str,
+                grammar=schema,
+                end=self.tool_end_str,
+            )
+        ])
+
+    def _reset_matcher(self):
+        self._matcher = llguidance.LLMatcher(self._llg_tok, self._grammar)
+        if self._bitmask is None:
+            self._bitmask = llguidance.torch.allocate_token_bitmask(1, self._llg_tok.vocab_size)
+        self._consumed = []
+        self._broken = bool(self._matcher.get_error())
 
     def _piece(self, tid):
         if tid not in self._tok_str:
@@ -220,7 +302,33 @@ class AtomicToolSchemaProcessor:
                     return False
         return True
 
+    def _call_llguidance(self, generated_ids, logits):
+        ids = [int(t) for t in generated_ids]
+        if self._matcher is None or len(ids) < len(self._consumed) or ids[:len(self._consumed)] != self._consumed:
+            self._reset_matcher()
+        if self._broken:
+            return logits
+        for tid in ids[len(self._consumed):]:
+            if not self._matcher.consume_token(tid):
+                self._broken = True
+                return logits
+            self._consumed.append(tid)
+        if self._matcher.is_stopped():
+            return logits
+        llguidance.torch.fill_next_token_bitmask(self._matcher, self._bitmask, 0)
+        out = logits.clone()
+        vocab = out.shape[-1]
+        cutoff = 32 * self._bitmask.shape[1]
+        if vocab > cutoff:
+            out[:, cutoff:] = float("-inf")
+        bm_dev = self._bitmask if self._bitmask.device == out.device else self._bitmask.to(device=out.device, non_blocking=out.is_cuda)
+        target = out[:, :cutoff] if vocab > cutoff else out
+        llguidance.torch.apply_token_bitmask_inplace_kernel.__wrapped__(target, bm_dev)
+        return out
+
     def __call__(self, generated_ids, logits):
+        if self._grammar is not None:
+            return self._call_llguidance(generated_ids, logits)
         if not generated_ids or self.tool_start_id not in generated_ids:
             return logits
         last_start = len(generated_ids) - 1 - generated_ids[::-1].index(self.tool_start_id)
@@ -237,9 +345,7 @@ class AtomicToolSchemaProcessor:
         top_vals, top_idx = torch.topk(logits[0], k)
         allowed = []
         for idx_t in top_idx.tolist():
-            if idx_t in (self.tool_start_id, self.eos_id):
-                continue
-            if idx_t == self.tool_end_id:
+            if idx_t in (self.tool_start_id, self.eos_id, self.tool_end_id):
                 continue
             cand = cur_text + self._piece(idx_t)
             if self._prefix_valid(cand):

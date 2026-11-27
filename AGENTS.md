@@ -3,7 +3,7 @@
 ## Coding style
 
 - No comments, no docstrings.
-- Prefer standard library where possible; compiled Rust `tokenizers` and `safetensors` are used for tokenization and checkpoint weights.
+- Use compiled Rust `tokenizers` and `safetensors` for tokenization/weights, Rust `llguidance` for constrained tool-schema decoding, `fastapi`/`uvicorn`/`sse-starlette`/`openai`/`anthropic` + LiteLLM Proxy (`gptmodel-gateway`) for multi-provider serving (OpenAI, Claude, Gemini), and `json-repair`/`jiter` for tolerant tool JSON parsing.
 
 ## Test commands
 
@@ -16,7 +16,7 @@
 - `src/gptmodel/tokenization/`: Rust `tokenizers` BPE backend, dedicated atomic `ControlTokens`, and legacy SentencePiece `Tokenizer`.
 - `src/gptmodel/training/`: Multi-role `TextDataset`, packing, DPO, GRPO, TTT, ZeRO, and trainer.
 - `src/gptmodel/inference/`: Generation (`generate`, `generate_events`), sampling, decoders, KV cache, quantization, offload, and schema FSM `AtomicToolSchemaProcessor`.
-- `src/gptmodel/serving/`: `ModelEngine`, 3-way protocol translators (OpenAI Chat, OpenAI Responses, Anthropic Messages), and HTTP/SSE server (`gptmodel-serve`).
+- `src/gptmodel/serving/`: `ModelEngine`, protocol translators, and FastAPI/Uvicorn 3-way server (`gptmodel-serve`) built with official `openai` and `anthropic` Pydantic schemas + `sse-starlette`.
 - `scripts/`, `benchmarks/`, `tests/`, `checkpoints/`, `data/`.
 
 ## Forbidden operations

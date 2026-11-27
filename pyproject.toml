@@ -10,10 +10,20 @@ dependencies = [
     "torch>=2.2",
     "safetensors>=0.4",
     "tokenizers>=0.20",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "sse-starlette>=2.0",
+    "openai>=1.60",
+    "anthropic>=0.45",
+    "json-repair>=0.60",
+    "jiter>=0.8",
+    "llguidance>=1.5",
+    "litellm>=1.80",
 ]
 
 [project.scripts]
 gptmodel-serve = "gptmodel.serving.server:main"
+gptmodel-gateway = "gptmodel.serving.gateway:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
