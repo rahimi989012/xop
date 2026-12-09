@@ -27,7 +27,8 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         with torch.no_grad():
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
-                logits_c = F.linear(flat_h[start:end], weight, bias).float()
+                h_c = flat_h[start:end].to(weight.dtype)
+                logits_c = F.linear(h_c, weight, bias).float()
                 loss_sum = loss_sum + F.cross_entropy(
                     logits_c, flat_t[start:end], ignore_index=ignore_index, reduction="sum"
                 )
@@ -53,7 +54,7 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         with torch.no_grad():
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
-                h_c = flat_h[start:end]
+                h_c = flat_h[start:end].to(weight.dtype)
                 t_c = flat_t[start:end]
                 logits_c = F.linear(h_c, weight, bias).float()
                 probs_c = F.softmax(logits_c, dim=-1)
@@ -62,10 +63,10 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
                     row_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
                     probs_c[row_idx, t_c[row_idx]] -= 1.0
                 probs_c = probs_c * valid.unsqueeze(-1).float() * scale
-                d_logits = probs_c.to(h_c.dtype)
+                d_logits = probs_c.to(weight.dtype)
 
                 if grad_h is not None:
-                    grad_h[start:end] = torch.matmul(d_logits, weight)
+                    grad_h[start:end] = torch.matmul(d_logits, weight).to(grad_h.dtype)
                 if grad_w is not None:
                     grad_w.addmm_(d_logits.t(), h_c)
                 if grad_b is not None:

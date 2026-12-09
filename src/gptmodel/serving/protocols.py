@@ -37,7 +37,7 @@ _UNCLOSED_TOOL_TAG_RE = re.compile(
     flags=re.DOTALL | re.IGNORECASE,
 )
 _ANY_TOOL_TAG_RE = re.compile(
-    r"</?(?:tool_call|toolcall|tools|function_call|functioncall)\b[^>]*>|<\|(?:endoftext|im_end|im_start|tool_response)\|>|</\|tool_response\|>",
+    r"</?(?:tool_call|toolcall|tools|function_call|functioncall|tool_response)\b[^>]*>|<\|(?:endoftext|im_end|im_start|tool_response)\|>|</\|tool_response\|>",
     flags=re.IGNORECASE,
 )
 _THINK_BLOCK_RE = re.compile(

@@ -30,4 +30,5 @@ from .model import (
 )
 from .moe import DeepSeekMoE, MoEFeedForward
 from .sparse_attention import InfiniAttention, NativeSparseAttention
+from .transplant import load_donor_state_dict, map_donor_keys, resolve_donor_path, transplant_from_hf, transplant_weights
 from .utils import get_device, set_seed

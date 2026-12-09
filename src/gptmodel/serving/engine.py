@@ -59,9 +59,15 @@ class ModelEngine(BaseModelBackend):
             self.tokenizer = tokenizer
         else:
             if tokenizer_path is None:
-                cand_qwen = Path(checkpoint_path).parent / "qwen2.5_coder_1.5b"
-                cand_sp = Path(checkpoint_path).parent / "sp.model"
-                tokenizer_path = cand_qwen if cand_qwen.is_dir() else cand_sp
+                ckpt_dir = Path(checkpoint_path).parent
+                cand_qwen = ckpt_dir / "qwen2.5_coder_1.5b"
+                cand_sp = ckpt_dir / "sp.model"
+                if (ckpt_dir / "tokenizer.json").exists():
+                    tokenizer_path = ckpt_dir
+                elif cand_qwen.is_dir():
+                    tokenizer_path = cand_qwen
+                else:
+                    tokenizer_path = cand_sp
             tok_p = Path(tokenizer_path)
             if tok_p.is_dir() or tok_p.name in ("tokenizer.json", "vocab.json"):
                 self.tokenizer = QwenTokenizer.load(str(tok_p))

@@ -1,7 +1,8 @@
 import json
+from pathlib import Path
 
 import torch
-from safetensors.torch import load_model, safe_open, save_model
+from safetensors.torch import load_file, safe_open, save_model
 
 from .model import GPT
 
@@ -16,6 +17,8 @@ def model_config_dict(model, extra=None):
         "num_layers": len(model.blocks),
         "heads": getattr(attn0, "heads", 8),
         "kv_heads": getattr(attn0, "kv_heads", getattr(attn0, "heads", 8)),
+        "head_dim": getattr(attn0, "head_dim", None),
+        "rms_norm_eps": getattr(model, "rms_norm_eps", None),
         "dropout": model.blocks[0].dropout.p,
         "max_length": model.max_length,
         "use_checkpointing": model.use_checkpointing,
@@ -49,6 +52,8 @@ def _build_from_config(config):
         num_layers=config["num_layers"],
         heads=config["heads"],
         kv_heads=config.get("kv_heads"),
+        head_dim=config.get("head_dim"),
+        rms_norm_eps=config.get("rms_norm_eps"),
         dropout=config["dropout"],
         max_length=config["max_length"],
         use_checkpointing=config.get("use_checkpointing", False),
@@ -99,13 +104,30 @@ def save_model_safetensors(model, path, extra=None):
 
 
 def load_gpt_model_safetensors(path, device):
-    with safe_open(path, framework="pt") as f:
-        config = json.loads(f.metadata()["config"])
+    p = Path(path)
+    if p.is_dir():
+        p = p / "model.safetensors"
+    with safe_open(str(p), framework="pt") as f:
+        meta = f.metadata() or {}
+        if "config" in meta:
+            config = json.loads(meta["config"])
+        else:
+            cfg_p = p.parent / "config.json"
+            with open(cfg_p, "r", encoding="utf-8") as cf:
+                config = json.load(cf)
+
+    sd = load_file(str(p), device="cpu")
+    if "token_embedding.weight" not in sd and "fc_out.weight" in sd:
+        sd["token_embedding.weight"] = sd["fc_out.weight"]
+    elif "fc_out.weight" not in sd and "token_embedding.weight" in sd:
+        sd["fc_out.weight"] = sd["token_embedding.weight"]
 
     loaded_model = _build_from_config(config)
+    emb_w = sd.get("token_embedding.weight")
+    if emb_w is not None and emb_w.dtype != loaded_model.token_embedding.weight.dtype:
+        loaded_model = loaded_model.to(dtype=emb_w.dtype)
 
+    loaded_model.load_state_dict(sd)
     loaded_model.fc_out.weight = loaded_model.token_embedding.weight
-
-    load_model(loaded_model, path)
 
     return loaded_model.to(device).eval()

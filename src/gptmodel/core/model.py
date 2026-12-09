@@ -136,6 +136,8 @@ class MultiHeadSelfAttention(nn.Module):
         use_dmc=False,
         quest_budget=None,
         flex_prefill=False,
+        head_dim=None,
+        rms_norm_eps=None,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -143,7 +145,8 @@ class MultiHeadSelfAttention(nn.Module):
         self.kv_heads = kv_heads if kv_heads is not None else heads
         self.window_size = window_size
         self.sink_tokens = sink_tokens
-        self.head_dim = embed_size // heads
+        self.head_dim = head_dim if head_dim is not None else (embed_size // heads)
+        self.q_dim = self.heads * self.head_dim
         self.qk_clip = qk_clip
         self.attn_logit_softcapping = attn_logit_softcapping
         self.use_flashinfer = use_flashinfer
@@ -155,18 +158,19 @@ class MultiHeadSelfAttention(nn.Module):
         self.quest_budget = quest_budget
         self.flex_prefill = flex_prefill
 
-        assert self.head_dim * heads == embed_size
+        if head_dim is None:
+            assert self.head_dim * heads == embed_size
         assert self.heads % self.kv_heads == 0
         self.num_groups = self.heads // self.kv_heads
 
         self.values = nn.Linear(embed_size, self.kv_heads * self.head_dim, bias=qkv_bias)
         self.keys = nn.Linear(embed_size, self.kv_heads * self.head_dim, bias=qkv_bias)
-        self.queries = nn.Linear(embed_size, embed_size, bias=qkv_bias)
-        self.fc_out = nn.Linear(embed_size, embed_size, bias=attn_out_bias)
+        self.queries = nn.Linear(embed_size, self.q_dim, bias=qkv_bias)
+        self.fc_out = nn.Linear(self.q_dim, embed_size, bias=attn_out_bias)
         self.rope = RotaryEmbedding(self.head_dim, base=rope_base, scaling_factor=rope_scaling_factor, rope_scaling=rope_scaling, interleaved=rope_interleaved)
         if qk_norm:
-            self.q_norm = nn.RMSNorm(self.head_dim)
-            self.k_norm = nn.RMSNorm(self.head_dim)
+            self.q_norm = nn.RMSNorm(self.head_dim, eps=rms_norm_eps)
+            self.k_norm = nn.RMSNorm(self.head_dim, eps=rms_norm_eps)
         if use_dmc:
             from ..inference.kv_ultra import DMCAccumulator
             self.dmc = DMCAccumulator(embed_size, self.kv_heads)
@@ -300,7 +304,7 @@ class MultiHeadSelfAttention(nn.Module):
                 is_causal=(is_causal and mask is None and past_key is None)
             )
 
-        out = out.transpose(1, 2).contiguous().view(N, seq_len, self.embed_size)
+        out = out.transpose(1, 2).contiguous().view(N, seq_len, self.q_dim)
         out = self.fc_out(out)
         return out, k, v
 
@@ -547,6 +551,8 @@ class GPTBlock(nn.Module):
         absorb_mla=False,
         use_deepgemm_moe=False,
         mor_recursions=1,
+        head_dim=None,
+        rms_norm_eps=None,
     ):
         super().__init__()
         self.layer_type = layer_type
@@ -601,9 +607,11 @@ class GPTBlock(nn.Module):
                 use_dmc=use_dmc,
                 quest_budget=quest_budget,
                 flex_prefill=flex_prefill,
+                head_dim=head_dim,
+                rms_norm_eps=rms_norm_eps,
             )
 
-        self.norm1 = nn.RMSNorm(embed_size)
+        self.norm1 = nn.RMSNorm(embed_size, eps=rms_norm_eps)
         hidden_dim = intermediate_size if intermediate_size is not None else int(8 * embed_size / 3)
 
         self.use_moe = use_moe or use_deepseek_moe or use_deepgemm_moe
@@ -640,7 +648,7 @@ class GPTBlock(nn.Module):
         else:
             self.feed_forward = SwiGLU(embed_size, hidden_dim)
 
-        self.norm2 = nn.RMSNorm(embed_size)
+        self.norm2 = nn.RMSNorm(embed_size, eps=rms_norm_eps)
         self.dropout = nn.Dropout(dropout)
         if mor_recursions > 1:
             self.mor_router = nn.Linear(embed_size, 1, bias=True)
@@ -747,6 +755,8 @@ class GPT(nn.Module):
         use_engram=False,
         engram_table_size=65536,
         token_merge_ratio=0.0,
+        head_dim=None,
+        rms_norm_eps=None,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -763,6 +773,7 @@ class GPT(nn.Module):
         self.duo_window_size = duo_window_size
         self.scale_embeddings = scale_embeddings
         self.token_merge_ratio = token_merge_ratio
+        self.rms_norm_eps = rms_norm_eps
 
         self.token_embedding = nn.Embedding(vocab_size, embed_size, padding_idx=pad_id)
         if use_engram:
@@ -818,6 +829,8 @@ class GPT(nn.Module):
                     absorb_mla=absorb_mla,
                     use_deepgemm_moe=use_deepgemm_moe,
                     mor_recursions=mor_recursions,
+                    head_dim=head_dim,
+                    rms_norm_eps=rms_norm_eps,
                 )
             )
         self.blocks = nn.ModuleList(blocks)
@@ -826,7 +839,7 @@ class GPT(nn.Module):
                 MTPBlock(embed_size, heads, kv_heads=kv_heads, dropout=dropout)
                 for _ in range(num_mtp_depth)
             ])
-        self.norm = nn.RMSNorm(embed_size)
+        self.norm = nn.RMSNorm(embed_size, eps=rms_norm_eps)
         self.fc_out = nn.Linear(embed_size, vocab_size, bias=False)
         self.dropout = nn.Dropout(dropout)
 
@@ -1031,6 +1044,8 @@ def build_model(
     use_engram=False,
     engram_table_size=65536,
     token_merge_ratio=0.0,
+    head_dim=None,
+    rms_norm_eps=None,
     device="cpu",
 ):
     if kv_heads is None or kv_heads > heads:
@@ -1083,6 +1098,8 @@ def build_model(
         use_engram=use_engram,
         engram_table_size=engram_table_size,
         token_merge_ratio=token_merge_ratio,
+        head_dim=head_dim,
+        rms_norm_eps=rms_norm_eps,
     )
     model.apply(initialize_weights)
     model.fc_out.weight = model.token_embedding.weight
