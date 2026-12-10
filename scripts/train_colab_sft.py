@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
@@ -102,6 +104,19 @@ def _build_param_groups(model, weight_decay):
     return groups
 
 
+def select_optimizer_mode(total_params, vram_gb, is_cuda):
+    if not is_cuda:
+        return "adamw"
+    param_gb = (total_params * 2.0) / (1024 ** 3)
+    if vram_gb >= max(55.0, param_gb * 6.0 + 6.0) or total_params < 1_800_000_000:
+        return "fused"
+    if vram_gb >= max(32.0, param_gb * 3.4 + 6.0):
+        return "adamw8bit"
+    if vram_gb >= max(18.0, param_gb * 2.1 + 3.0):
+        return "paged_adamw8bit"
+    return "offload"
+
+
 def build_optimizer(model, lr, weight_decay, optimizer_mode="auto", device=None):
     param_groups = _build_param_groups(model, weight_decay)
     total_params = sum(p.numel() for g in param_groups for p in g["params"])
@@ -109,16 +124,21 @@ def build_optimizer(model, lr, weight_decay, optimizer_mode="auto", device=None)
 
     chosen = optimizer_mode
     if chosen == "auto":
-        if not is_cuda:
-            chosen = "adamw"
-        else:
-            vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
-            if vram_gb >= 55.0 or total_params < 1_800_000_000:
-                chosen = "fused"
-            elif vram_gb >= 20.0:
-                chosen = "adamw8bit"
-            else:
-                chosen = "offload"
+        vram_gb = (
+            torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+            if is_cuda
+            else 0.0
+        )
+        chosen = select_optimizer_mode(total_params, vram_gb, is_cuda)
+
+    if chosen == "paged_adamw8bit":
+        try:
+            import bitsandbytes as bnb
+
+            return bnb.optim.PagedAdamW8bit(param_groups, lr=lr, betas=(0.9, 0.95), eps=1e-8), "paged_adamw8bit"
+        except Exception as exc:
+            print(f"[train_colab_sft] bitsandbytes PagedAdamW8bit unavailable ({exc}); falling back to offload", flush=True)
+            chosen = "offload"
 
     if chosen == "adamw8bit":
         try:
@@ -452,6 +472,12 @@ def train_sft(
             flush=True,
         )
 
+    for blk in model.blocks:
+        attn = getattr(blk, "self_attention", None)
+        rope = getattr(attn, "rope", None)
+        if rope is not None and hasattr(rope, "prewarm"):
+            rope.prewarm(max(max_seq_len, model.max_length), device)
+
     if compile_model and device.type == "cuda" and sys.platform != "win32":
         model = torch.compile(model)
 
@@ -516,6 +542,8 @@ def train_sft(
 
             is_last_batch = (step_idx + 1 == len(train_loader))
             if (step_idx + 1) % max(grad_accum, 1) == 0 or is_last_batch:
+                if global_step == 0 and device.type == "cuda":
+                    torch.cuda.empty_cache()
                 scaler.unscale_(optimizer)
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
                 scaler.step(optimizer)
@@ -695,7 +723,11 @@ def parse_args(argv=None):
     p.add_argument("--no-chunked-ce", action="store_true")
     p.add_argument("--ce-chunk-size", type=int, default=128)
     p.add_argument("--compile", action="store_true")
-    p.add_argument("--optimizer", choices=["auto", "fused", "adamw8bit", "adamw", "offload"], default="auto")
+    p.add_argument(
+        "--optimizer",
+        choices=["auto", "fused", "adamw8bit", "paged_adamw8bit", "adamw", "offload"],
+        default="auto",
+    )
     p.add_argument("--no-grad-checkpointing", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--smoke-test", action="store_true")

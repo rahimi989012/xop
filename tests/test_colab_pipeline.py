@@ -310,6 +310,14 @@ class TestColabPipeline(unittest.TestCase):
             mock_api.upload_folder.assert_called_once()
             self.assertTrue((out_dir_resumed / "best" / "README.md").exists())
 
+    def test_select_optimizer_mode_gpu_tiers(self):
+        p_4b = 4_022_000_000
+        self.assertEqual(trainer_mod.select_optimizer_mode(p_4b, 79.2, True), "fused")
+        self.assertEqual(trainer_mod.select_optimizer_mode(p_4b, 39.5, True), "adamw8bit")
+        self.assertEqual(trainer_mod.select_optimizer_mode(p_4b, 22.03, True), "paged_adamw8bit")
+        self.assertEqual(trainer_mod.select_optimizer_mode(p_4b, 14.7, True), "offload")
+        self.assertEqual(trainer_mod.select_optimizer_mode(p_4b, 0.0, False), "adamw")
+
     def test_colab_notebook_valid_json_and_python_cells(self):
         nb_path = ROOT / "notebooks" / "colab_train.ipynb"
         self.assertTrue(nb_path.exists())
