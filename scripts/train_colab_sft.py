@@ -117,6 +117,16 @@ def select_optimizer_mode(total_params, vram_gb, is_cuda):
     return "offload"
 
 
+def should_enable_compile(compile_requested, total_params, vram_gb, is_cuda, platform_name=None):
+    if not compile_requested or not is_cuda:
+        return False
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "win32":
+        return False
+    param_gb = (total_params * 2.0) / (1024 ** 3)
+    return vram_gb >= max(32.0, param_gb * 3.5 + 6.0) or total_params < 1_800_000_000
+
+
 def build_optimizer(model, lr, weight_decay, optimizer_mode="auto", device=None):
     param_groups = _build_param_groups(model, weight_decay)
     total_params = sum(p.numel() for g in param_groups for p in g["params"])
@@ -492,11 +502,23 @@ def train_sft(
         if rope is not None and hasattr(rope, "prewarm"):
             rope.prewarm(max(max_seq_len, model.max_length), device)
 
-    if compile_model and device.type == "cuda" and sys.platform != "win32":
+    total_params = sum(p.numel() for p in set(model.parameters()) if p.requires_grad)
+    vram_gb = (
+        torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+        if device.type == "cuda"
+        else 0.0
+    )
+    use_compile = should_enable_compile(compile_model, total_params, vram_gb, device.type == "cuda")
+    if use_compile:
         model = torch.compile(model)
+    elif compile_model and device.type == "cuda":
+        print(
+            f"[train_colab_sft] skipping torch.compile on {vram_gb:.1f}GB GPU to avoid backward OOM",
+            flush=True,
+        )
 
     print(
-        f"[train_colab_sft] optimizer={chosen_opt} amp={amp_dtype if use_amp else 'off'} "
+        f"[train_colab_sft] optimizer={chosen_opt} compile={use_compile} amp={amp_dtype if use_amp else 'off'} "
         f"packed={packed} chunked_ce={chunked_ce} total_steps={total_steps} grad_accum={grad_accum}",
         flush=True,
     )

@@ -926,6 +926,7 @@ class GPT(nn.Module):
         if self.engram is not None:
             x = self.engram(x, input_ids=input_ids)
 
+        keep_kv = not (return_hidden_states and not return_mtp and self.training)
         new_keys = []
         new_values = []
         hidden_layers = [] if return_hidden_layers else None
@@ -952,8 +953,9 @@ class GPT(nn.Module):
 
             if hidden_layers is not None:
                 hidden_layers.append(x)
-            new_keys.append(k)
-            new_values.append(v)
+            if keep_kv:
+                new_keys.append(k)
+                new_values.append(v)
 
         x = self.norm(x)
         if return_hidden_states and not return_mtp:

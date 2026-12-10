@@ -317,6 +317,10 @@ class TestColabPipeline(unittest.TestCase):
         self.assertEqual(trainer_mod.select_optimizer_mode(p_4b, 22.03, True), "paged_adamw8bit")
         self.assertEqual(trainer_mod.select_optimizer_mode(p_4b, 14.7, True), "offload")
         self.assertEqual(trainer_mod.select_optimizer_mode(p_4b, 0.0, False), "adamw")
+        self.assertTrue(trainer_mod.should_enable_compile(True, p_4b, 79.2, True, "linux"))
+        self.assertTrue(trainer_mod.should_enable_compile(True, p_4b, 39.5, True, "linux"))
+        self.assertFalse(trainer_mod.should_enable_compile(True, p_4b, 22.03, True, "linux"))
+        self.assertFalse(trainer_mod.should_enable_compile(True, p_4b, 14.7, True, "linux"))
 
     def test_colab_notebook_valid_json_and_python_cells(self):
         nb_path = ROOT / "notebooks" / "colab_train.ipynb"
