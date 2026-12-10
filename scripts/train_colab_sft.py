@@ -179,6 +179,17 @@ def build_scheduler(optimizer, total_steps, warmup_ratio=0.05):
     )
 
 
+def _fmt_duration(seconds):
+    s = max(0, int(round(seconds)))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m"
+    if m > 0:
+        return f"{m}m{sec:02d}s"
+    return f"{sec}s"
+
+
 def _save_bundle(
     model,
     save_dir,
@@ -205,12 +216,15 @@ def _save_bundle(
     if trainer_state is not None:
         torch.save(trainer_state, str(dst / "trainer_state.pt"))
 
+    msg = f"[save] {dst}"
     if backup_dir:
         b_dst = Path(backup_dir) / (backup_subdir or dst.name)
         b_dst.mkdir(parents=True, exist_ok=True)
         for item in dst.iterdir():
             if item.is_file():
                 shutil.copy2(str(item), str(b_dst / item.name))
+        msg += f" (backed up -> {b_dst})"
+    print(msg, flush=True)
 
 
 def _find_resume_dir(out_dir, backup_dir=None):
@@ -488,6 +502,8 @@ def train_sft(
     )
 
     t0 = time.time()
+    train_start = t0
+    steps_at_start = global_step
     running_loss = 0.0
     running_tokens = 0
     running_micro = 0
@@ -553,25 +569,30 @@ def train_sft(
                 global_step += 1
 
                 if global_step % max(log_every, 1) == 0 or global_step == 1 or global_step == total_steps:
-                    elapsed = max(time.time() - t0, 1e-6)
+                    now = time.time()
+                    elapsed = max(now - t0, 1e-6)
                     avg_l = running_loss / max(running_micro, 1)
                     tps = running_tokens / elapsed
                     cur_lr = optimizer.param_groups[0]["lr"]
+                    pct = 100.0 * global_step / max(total_steps, 1)
+                    done_steps = max(global_step - steps_at_start, 1)
+                    sec_per_step = (now - train_start) / done_steps
+                    eta_str = _fmt_duration(sec_per_step * max(total_steps - global_step, 0))
                     vram_str = ""
                     if device.type == "cuda":
                         alloc = torch.cuda.memory_allocated(device) / (1024 ** 3)
                         peak = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
                         vram_str = f" vram={alloc:.1f}/{peak:.1f}GB"
                     print(
-                        f"[step {global_step}/{total_steps}] loss={avg_l:.4f} "
+                        f"[step {global_step}/{total_steps} ({pct:.1f}%)] loss={avg_l:.4f} "
                         f"ppl={math.exp(min(avg_l, 20.0)):.2f} lr={cur_lr:.2e} "
-                        f"gnorm={float(grad_norm):.2f} tok/s={tps:,.0f}{vram_str}",
+                        f"gnorm={float(grad_norm):.2f} tok/s={tps:,.0f}{vram_str} eta={eta_str}",
                         flush=True,
                     )
                     running_loss = 0.0
                     running_tokens = 0
                     running_micro = 0
-                    t0 = time.time()
+                    t0 = now
 
                 do_eval = val_loader is not None and eval_every > 0 and (global_step % eval_every == 0)
                 if do_eval:
