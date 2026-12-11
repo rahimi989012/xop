@@ -322,6 +322,37 @@ class TestColabPipeline(unittest.TestCase):
         self.assertFalse(trainer_mod.should_enable_compile(True, p_4b, 22.03, True, "linux"))
         self.assertFalse(trainer_mod.should_enable_compile(True, p_4b, 14.7, True, "linux"))
 
+    def test_paged_optimizer_resume_rebuilds_paged_buffers(self):
+        p = torch.nn.Parameter(torch.zeros(4, 4))
+        created = []
+
+        class FakePagedOpt:
+            def __init__(self):
+                self.state = {}
+
+            def load_state_dict(self, sd, move_to_device=True):
+                self.state[p] = {
+                    "step": 450,
+                    "state1": sd["s1"].clone(),
+                    "state2": sd["s2"].clone(),
+                    "absmax1": torch.ones(1),
+                }
+
+            def get_state_buffer(self, param, dtype=torch.uint8):
+                buf = torch.zeros_like(param, dtype=dtype)
+                created.append((param, dtype, buf))
+                return buf
+
+        opt = FakePagedOpt()
+        s1 = torch.arange(16, dtype=torch.uint8).view(4, 4)
+        s2 = (torch.arange(16, dtype=torch.uint8) + 3).view(4, 4)
+        trainer_mod._load_optimizer_state(opt, {"s1": s1, "s2": s2}, "paged_adamw8bit", torch.device("cpu"))
+        self.assertEqual(len(created), 2)
+        self.assertIs(opt.state[p]["state1"], created[0][2])
+        self.assertIs(opt.state[p]["state2"], created[1][2])
+        self.assertTrue(torch.equal(opt.state[p]["state1"], s1))
+        self.assertTrue(torch.equal(opt.state[p]["state2"], s2))
+
     def test_colab_notebook_valid_json_and_python_cells(self):
         nb_path = ROOT / "notebooks" / "colab_train.ipynb"
         self.assertTrue(nb_path.exists())

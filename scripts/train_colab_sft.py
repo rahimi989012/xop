@@ -1,5 +1,6 @@
 import argparse
 import functools
+import gc
 import json
 import math
 import os
@@ -235,6 +236,29 @@ def _save_bundle(
                 shutil.copy2(str(item), str(b_dst / item.name))
         msg += f" (backed up -> {b_dst})"
     print(msg, flush=True)
+
+
+def _load_optimizer_state(optimizer, saved_opt_state, chosen_opt, device):
+    if chosen_opt == "paged_adamw8bit" and hasattr(optimizer, "get_state_buffer"):
+        try:
+            optimizer.load_state_dict(saved_opt_state, move_to_device=False)
+        except TypeError:
+            optimizer.load_state_dict(saved_opt_state)
+        for p, st in optimizer.state.items():
+            for k in list(st.keys()):
+                v = st[k]
+                if not torch.is_tensor(v):
+                    continue
+                if k in ("state1", "state2"):
+                    buf = optimizer.get_state_buffer(p, dtype=v.dtype)
+                    buf.copy_(v)
+                    st[k] = buf
+                elif v.device != p.device:
+                    st[k] = v.to(device=p.device)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        return
+    optimizer.load_state_dict(saved_opt_state)
 
 
 def _find_resume_dir(out_dir, backup_dir=None):
@@ -482,7 +506,7 @@ def train_sft(
     if resume_dir is not None:
         state = torch.load(str(resume_dir / "trainer_state.pt"), map_location="cpu")
         try:
-            optimizer.load_state_dict(state["optimizer"])
+            _load_optimizer_state(optimizer, state["optimizer"], chosen_opt, device)
             scheduler.load_state_dict(state["scheduler"])
         except Exception as exc:
             print(f"[train_colab_sft] warning: partial resume state ({exc})", flush=True)
@@ -490,11 +514,22 @@ def train_sft(
         start_epoch = int(state.get("epoch", 0))
         resume_micro_step = int(state.get("micro_step", 0))
         best_val_loss = float(state.get("best_val_loss", float("inf")))
-        print(
-            f"[train_colab_sft] resumed at global_step={global_step} epoch={start_epoch} "
-            f"micro_step={resume_micro_step} best_val={best_val_loss:.4f}",
-            flush=True,
-        )
+        del state
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            vram_after = torch.cuda.memory_allocated(device) / (1024 ** 3)
+            print(
+                f"[train_colab_sft] resumed at global_step={global_step} epoch={start_epoch} "
+                f"micro_step={resume_micro_step} best_val={best_val_loss:.4f} vram={vram_after:.1f}GB",
+                flush=True,
+            )
+        else:
+            print(
+                f"[train_colab_sft] resumed at global_step={global_step} epoch={start_epoch} "
+                f"micro_step={resume_micro_step} best_val={best_val_loss:.4f}",
+                flush=True,
+            )
 
     for blk in model.blocks:
         attn = getattr(blk, "self_attention", None)
