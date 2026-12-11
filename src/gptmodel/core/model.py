@@ -1,4 +1,5 @@
 import math
+import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -8,6 +9,37 @@ try:
     import flashinfer
 except ImportError:
     flashinfer = None
+
+try:
+    from torch.nn.attention.flex_attention import BlockMask as _FlexBlockMask
+    from torch.nn.attention.flex_attention import create_block_mask as _create_block_mask
+    from torch.nn.attention.flex_attention import flex_attention as _flex_attention_fn
+except Exception:
+    _FlexBlockMask = None
+    _create_block_mask = None
+    _flex_attention_fn = None
+
+_COMPILED_FLEX_ATTN = None
+
+
+def _flex_attention_available(device):
+    if _flex_attention_fn is None or _create_block_mask is None:
+        return False
+    if device.type != "cuda" or sys.platform == "win32":
+        return False
+    try:
+        import triton
+
+        return triton is not None
+    except Exception:
+        return False
+
+
+def _run_flex_attention(q, k, v, block_mask, enable_gqa=False):
+    global _COMPILED_FLEX_ATTN
+    if _COMPILED_FLEX_ATTN is None:
+        _COMPILED_FLEX_ATTN = torch.compile(_flex_attention_fn)
+    return _COMPILED_FLEX_ATTN(q, k, v, block_mask=block_mask, enable_gqa=enable_gqa)
 
 
 def _yarn_correction_dim(num_rotations, dim, base, max_pos):
@@ -107,8 +139,11 @@ class SwiGLU(nn.Module):
         self.w1 = nn.Linear(d_model, hidden_dim, bias=False)
         self.w2 = nn.Linear(d_model, hidden_dim, bias=False)
         self.w3 = nn.Linear(hidden_dim, d_model, bias=False)
+        self._liger_silu_mul = None
 
     def forward(self, x):
+        if self._liger_silu_mul is not None and x.is_cuda:
+            return self.w3(self._liger_silu_mul(self.w1(x), self.w2(x)))
         return self.w3(F.silu(self.w1(x)) * self.w2(x))
 
 
@@ -138,6 +173,7 @@ class MultiHeadSelfAttention(nn.Module):
         flex_prefill=False,
         head_dim=None,
         rms_norm_eps=None,
+        dropout=0.0,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -157,6 +193,7 @@ class MultiHeadSelfAttention(nn.Module):
         self.use_dmc = use_dmc
         self.quest_budget = quest_budget
         self.flex_prefill = flex_prefill
+        self.attn_dropout = float(dropout)
 
         if head_dim is None:
             assert self.head_dim * heads == embed_size
@@ -260,49 +297,61 @@ class MultiHeadSelfAttention(nn.Module):
                 allowed = allowed & (within_window | is_sink)
             mask = allowed.view(1, 1, seq_len, kv_len).expand(N, 1, seq_len, kv_len)
 
-        k_expanded = k.repeat_interleave(self.num_groups, dim=1)
-        v_expanded = v.repeat_interleave(self.num_groups, dim=1)
+        attn_p = self.attn_dropout if self.training else 0.0
+        use_gqa = self.num_groups > 1
 
-        if self.quest_selector is not None and past_key is not None and seq_len == 1 and mask is None:
-            k_expanded, v_expanded = self.quest_selector.select_kv(q, k_expanded, v_expanded)
-
-        if self.flex_attn is not None and past_key is None and seq_len > 32 and mask is None:
-            out = self.flex_attn(q, k_expanded, v_expanded)
-        elif self.attn_logit_softcapping is not None:
-            scores = torch.matmul(q, k_expanded.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            scores = self.attn_logit_softcapping * torch.tanh(scores / self.attn_logit_softcapping)
-            if mask is not None:
-                if mask.dtype == torch.bool:
-                    scores = scores.masked_fill(~mask, float("-inf"))
-                else:
-                    scores = scores + mask
-            elif is_causal and past_key is None:
-                causal = torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool).tril()
-                scores = scores.masked_fill(~causal.unsqueeze(0).unsqueeze(0), float("-inf"))
-            probs = F.softmax(scores, dim=-1)
-            if self.training:
-                probs = F.dropout(probs, p=0.1)
-            out = torch.matmul(probs, v_expanded)
-        elif self.attn_backend != "sdpa":
-            from .architectures import attn_kernel_forward
-            out = attn_kernel_forward(
-                q, k_expanded, v_expanded, mask=mask,
-                dropout_p=(0.1 if self.training else 0.0),
-                is_causal=(is_causal and mask is None and past_key is None),
-                backend=self.attn_backend,
-            )
-        elif self.use_flashinfer and flashinfer is not None and q.is_cuda and mask is None:
+        if _FlexBlockMask is not None and isinstance(mask, _FlexBlockMask) and self.attn_logit_softcapping is None:
+            out = _run_flex_attention(q, k, v, mask, enable_gqa=use_gqa)
+        elif (
+            self.quest_selector is None
+            and self.flex_attn is None
+            and self.attn_logit_softcapping is None
+            and self.attn_backend == "sdpa"
+        ):
             out = F.scaled_dot_product_attention(
-                q, k_expanded, v_expanded, attn_mask=mask,
-                dropout_p=(0.1 if self.training else 0.0),
-                is_causal=(is_causal and mask is None and past_key is None)
+                q, k, v, attn_mask=mask,
+                dropout_p=attn_p,
+                is_causal=(is_causal and mask is None and past_key is None),
+                enable_gqa=use_gqa,
             )
         else:
-            out = F.scaled_dot_product_attention(
-                q, k_expanded, v_expanded, attn_mask=mask,
-                dropout_p=(0.1 if self.training else 0.0),
-                is_causal=(is_causal and mask is None and past_key is None)
-            )
+            k_expanded = k.repeat_interleave(self.num_groups, dim=1) if use_gqa else k
+            v_expanded = v.repeat_interleave(self.num_groups, dim=1) if use_gqa else v
+
+            if self.quest_selector is not None and past_key is not None and seq_len == 1 and mask is None:
+                k_expanded, v_expanded = self.quest_selector.select_kv(q, k_expanded, v_expanded)
+
+            if self.flex_attn is not None and past_key is None and seq_len > 32 and mask is None:
+                out = self.flex_attn(q, k_expanded, v_expanded)
+            elif self.attn_logit_softcapping is not None:
+                scores = torch.matmul(q, k_expanded.transpose(-2, -1)) / math.sqrt(self.head_dim)
+                scores = self.attn_logit_softcapping * torch.tanh(scores / self.attn_logit_softcapping)
+                if mask is not None:
+                    if mask.dtype == torch.bool:
+                        scores = scores.masked_fill(~mask, float("-inf"))
+                    else:
+                        scores = scores + mask
+                elif is_causal and past_key is None:
+                    causal = torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool).tril()
+                    scores = scores.masked_fill(~causal.unsqueeze(0).unsqueeze(0), float("-inf"))
+                probs = F.softmax(scores, dim=-1)
+                if attn_p > 0.0:
+                    probs = F.dropout(probs, p=attn_p)
+                out = torch.matmul(probs, v_expanded)
+            elif self.attn_backend != "sdpa":
+                from .architectures import attn_kernel_forward
+                out = attn_kernel_forward(
+                    q, k_expanded, v_expanded, mask=mask,
+                    dropout_p=attn_p,
+                    is_causal=(is_causal and mask is None and past_key is None),
+                    backend=self.attn_backend,
+                )
+            else:
+                out = F.scaled_dot_product_attention(
+                    q, k_expanded, v_expanded, attn_mask=mask,
+                    dropout_p=attn_p,
+                    is_causal=(is_causal and mask is None and past_key is None),
+                )
 
         out = out.transpose(1, 2).contiguous().view(N, seq_len, self.q_dim)
         out = self.fc_out(out)
@@ -609,6 +658,7 @@ class GPTBlock(nn.Module):
                 flex_prefill=flex_prefill,
                 head_dim=head_dim,
                 rms_norm_eps=rms_norm_eps,
+                dropout=dropout,
             )
 
         self.norm1 = nn.RMSNorm(embed_size, eps=rms_norm_eps)
@@ -774,6 +824,8 @@ class GPT(nn.Module):
         self.scale_embeddings = scale_embeddings
         self.token_merge_ratio = token_merge_ratio
         self.rms_norm_eps = rms_norm_eps
+        self.use_flex_attention = False
+        self.checkpoint_every_k = 1
 
         self.token_embedding = nn.Embedding(vocab_size, embed_size, padding_idx=pad_id)
         if use_engram:
@@ -864,6 +916,23 @@ class GPT(nn.Module):
         padding = (x != self.pad_id).unsqueeze(1).unsqueeze(2)
         return causal & padding
 
+    def make_block_mask(self, x, document_ids=None, is_causal=True):
+        N, seq_len = x.shape
+        if document_ids is not None:
+            def mask_mod(b, h, q_idx, kv_idx):
+                same_doc = (document_ids[b, q_idx] == document_ids[b, kv_idx]) & (document_ids[b, kv_idx] >= 0)
+                if is_causal:
+                    valid = same_doc & (q_idx >= kv_idx)
+                else:
+                    valid = same_doc
+                return valid | (q_idx == kv_idx)
+        else:
+            def mask_mod(b, h, q_idx, kv_idx):
+                if is_causal:
+                    return q_idx >= kv_idx
+                return q_idx >= 0
+        return _create_block_mask(mask_mod, B=N, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=x.device)
+
     def moe_aux_loss(self):
         losses = [
             block.feed_forward.load_balancing_loss()
@@ -897,27 +966,39 @@ class GPT(nn.Module):
 
         effective_causal = self.causal if is_causal is None else is_causal
 
-        if mask is None:
-            can_omit_mask = (
-                self.window_size is None
+        if mask is None and past_keys is None:
+            all_std_attn = all(
+                isinstance(getattr(getattr(b, "_orig_mod", b), "self_attention", None), MultiHeadSelfAttention)
+                and getattr(getattr(b, "_orig_mod", b).self_attention, "attn_logit_softcapping", None) is None
+                and getattr(getattr(b, "_orig_mod", b).self_attention, "flex_attn", None) is None
+                for b in self.blocks
+            )
+            can_flex = (
+                self.use_flex_attention
+                and document_ids is not None
+                and self.window_size is None
                 and self.duo_heads_mask is None
                 and self.token_merger is None
-                and document_ids is None
-                and effective_causal
-                and not self.training
-                and all(
-                    isinstance(getattr(b, "attention", None), MultiHeadSelfAttention)
-                    and getattr(b.attention, "attn_logit_softcapping", None) is None
-                    and getattr(b.attention, "flex_attn", None) is None
-                    for b in self.blocks
+                and all_std_attn
+                and _flex_attention_available(input_ids.device)
+            )
+            if can_flex:
+                mask = self.make_block_mask(input_ids, document_ids=document_ids, is_causal=effective_causal)
+            else:
+                can_omit_mask = (
+                    self.window_size is None
+                    and self.duo_heads_mask is None
+                    and self.token_merger is None
+                    and document_ids is None
+                    and effective_causal
+                    and all_std_attn
+                    and not (input_ids == self.pad_id).any()
                 )
-                and not (input_ids == self.pad_id).any()
-            )
-            mask = (
-                self.make_causal_mask(input_ids, self.window_size, self.sink_tokens, document_ids, is_causal=effective_causal)
-                if (past_keys is None and not can_omit_mask)
-                else None
-            )
+                mask = (
+                    self.make_causal_mask(input_ids, self.window_size, self.sink_tokens, document_ids, is_causal=effective_causal)
+                    if not can_omit_mask
+                    else None
+                )
 
         tok_emb = self.token_embedding(input_ids)
         if self.scale_embeddings:
@@ -936,7 +1017,14 @@ class GPT(nn.Module):
             past_key = None if past_keys is None else past_keys[i]
             past_value = None if past_values is None else past_values[i]
 
-            if self.use_checkpointing and self.training and past_keys is None:
+            should_ckpt = (
+                self.use_checkpointing
+                and self.training
+                and past_keys is None
+                and self.checkpoint_every_k > 0
+                and (self.checkpoint_every_k == 1 or (i % self.checkpoint_every_k == 0))
+            )
+            if should_ckpt:
                 x, k, v = grad_checkpoint(
                     block, x, mask, past_key, past_value, position_ids, effective_causal, use_reentrant=False
                 )

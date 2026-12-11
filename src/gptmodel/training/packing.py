@@ -18,24 +18,13 @@ def _finalize_pack(ids, labels, doc_ids, pos_ids, max_seq_len, pad_id):
     )
 
 
-def pack_sequences(examples, max_seq_len, pad_id):
+def _pack_greedy(items, max_seq_len, pad_id):
     packs = []
-
     current_ids, current_labels, current_doc_ids, current_pos_ids = [], [], [], []
     doc_counter = 0
 
-    for ids, labels in examples:
-        ids = ids.tolist() if torch.is_tensor(ids) else list(ids)
-        labels = labels.tolist() if torch.is_tensor(labels) else list(labels)
-
-        if len(ids) > max_seq_len:
-            ids = ids[:max_seq_len]
-            labels = labels[:max_seq_len]
-
+    for ids, labels in items:
         length = len(ids)
-        if length == 0:
-            continue
-
         if len(current_ids) + length > max_seq_len:
             packs.append(_finalize_pack(
                 current_ids, current_labels, current_doc_ids, current_pos_ids, max_seq_len, pad_id,
@@ -55,9 +44,71 @@ def pack_sequences(examples, max_seq_len, pad_id):
     return packs
 
 
+def _pack_bfd(items, max_seq_len, pad_id):
+    sorted_items = sorted(items, key=lambda pair: len(pair[0]), reverse=True)
+    bins = []
+    buckets = [[] for _ in range(max_seq_len + 1)]
+    occupied_mask = 0
+
+    for ids, labels in sorted_items:
+        length = len(ids)
+        masked = occupied_mask >> length
+        if masked:
+            rem = length + (masked & -masked).bit_length() - 1
+            bin_idx = buckets[rem].pop()
+            if not buckets[rem]:
+                occupied_mask &= ~(1 << rem)
+            b_ids, b_labels, b_doc_ids, b_pos_ids, doc_counter = bins[bin_idx]
+            b_ids.extend(ids)
+            b_labels.extend(labels)
+            b_doc_ids.extend([doc_counter] * length)
+            b_pos_ids.extend(range(length))
+            bins[bin_idx] = (b_ids, b_labels, b_doc_ids, b_pos_ids, doc_counter + 1)
+            new_rem = rem - length
+            if new_rem > 0:
+                buckets[new_rem].append(bin_idx)
+                occupied_mask |= 1 << new_rem
+        else:
+            bin_idx = len(bins)
+            bins.append((
+                list(ids),
+                list(labels),
+                [0] * length,
+                list(range(length)),
+                1,
+            ))
+            new_rem = max_seq_len - length
+            if new_rem > 0:
+                buckets[new_rem].append(bin_idx)
+                occupied_mask |= 1 << new_rem
+
+    return [
+        _finalize_pack(b_ids, b_labels, b_doc_ids, b_pos_ids, max_seq_len, pad_id)
+        for b_ids, b_labels, b_doc_ids, b_pos_ids, _ in bins
+    ]
+
+
+def pack_sequences(examples, max_seq_len, pad_id, strategy="ffd"):
+    items = []
+    for ids, labels in examples:
+        ids = ids.tolist() if torch.is_tensor(ids) else list(ids)
+        labels = labels.tolist() if torch.is_tensor(labels) else list(labels)
+        if len(ids) > max_seq_len:
+            ids = ids[:max_seq_len]
+            labels = labels[:max_seq_len]
+        if ids:
+            items.append((ids, labels))
+
+    if not items:
+        return []
+    if strategy == "greedy":
+        return _pack_greedy(items, max_seq_len, pad_id)
+    return _pack_bfd(items, max_seq_len, pad_id)
+
+
 class PackedDataset(Dataset):
-    def __init__(self, examples, max_seq_len, pad_id):
-        self.packs = pack_sequences(examples, max_seq_len, pad_id)
+    def __init__(self, examples, max_seq_len, pad_id, strategy="ffd"):
+        self.packs = pack_sequences(examples, max_seq_len, pad_id, strategy=strategy)
 
     def __len__(self):
         return len(self.packs)
@@ -75,9 +126,9 @@ def packed_collate_fn(batch):
     return input_ids, labels, position_ids, document_ids
 
 
-def packing_stats(examples, max_seq_len):
-    total_real_tokens = sum(len(ids) for ids, _ in examples)
-    n_packs = len(pack_sequences(examples, max_seq_len, pad_id=0))
+def packing_stats(examples, max_seq_len, strategy="ffd"):
+    total_real_tokens = sum(min(len(ids), max_seq_len) for ids, _ in examples)
+    n_packs = len(pack_sequences(examples, max_seq_len, pad_id=0, strategy=strategy))
     packed_capacity = n_packs * max_seq_len
 
     unpacked_capacity = len(examples) * max_seq_len

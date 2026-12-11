@@ -1,3 +1,5 @@
+import types
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -6,6 +8,21 @@ try:
     import liger_kernel.transformers as _liger_ext
 except ImportError:
     _liger_ext = None
+
+try:
+    from liger_kernel.ops.rms_norm import LigerRMSNormFunction as _liger_rms_fn
+except Exception:
+    _liger_rms_fn = None
+
+try:
+    from liger_kernel.ops.swiglu import LigerSiLUMulFunction as _liger_silu_mul_fn
+except Exception:
+    _liger_silu_mul_fn = None
+
+try:
+    from cut_cross_entropy import linear_cross_entropy as _cce_linear_ce
+except ImportError:
+    _cce_linear_ce = None
 
 
 class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
@@ -83,6 +100,62 @@ def chunked_linear_cross_entropy(hidden_states, weight, targets, bias=None, igno
     )
 
 
+def fused_linear_cross_entropy(hidden_states, weight, targets, bias=None, ignore_index=-100, chunk_size=128):
+    if hidden_states.is_cuda:
+        if _liger_ext is not None and hasattr(_liger_ext, "LigerFusedLinearCrossEntropyLoss"):
+            loss_fn = _liger_ext.LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
+            flat_h = hidden_states.reshape(-1, hidden_states.size(-1)).to(weight.dtype)
+            flat_t = targets.reshape(-1)
+            if (flat_t != ignore_index).any():
+                return loss_fn(weight, flat_h, flat_t, bias=bias)
+            return hidden_states.sum() * 0.0
+        if _cce_linear_ce is not None and bias is None:
+            return _cce_linear_ce(hidden_states.to(weight.dtype), weight, targets, ignore_index=ignore_index)
+    return chunked_linear_cross_entropy(
+        hidden_states, weight, targets, bias=bias, ignore_index=ignore_index, chunk_size=chunk_size
+    )
+
+
+def _make_liger_rmsnorm_forward(eps_val):
+    def _forward(self, x):
+        if x.is_cuda and _liger_rms_fn is not None and self.weight is not None:
+            return _liger_rms_fn.apply(x, self.weight, eps_val, 0.0, "llama", False)
+        return F.rms_norm(x, self.normalized_shape, self.weight, self.eps)
+
+    return _forward
+
+
+def apply_liger_kernels(model):
+    patched = []
+    swiglu_count = 0
+    rmsnorm_count = 0
+
+    for mod in model.modules():
+        if _liger_silu_mul_fn is not None and hasattr(mod, "_liger_silu_mul"):
+            mod._liger_silu_mul = _liger_silu_mul_fn.apply
+            swiglu_count += 1
+        elif _liger_rms_fn is not None and isinstance(mod, nn.RMSNorm) and mod.weight is not None:
+            eps_val = float(mod.eps) if mod.eps is not None else 1e-6
+            mod.forward = types.MethodType(_make_liger_rmsnorm_forward(eps_val), mod)
+            rmsnorm_count += 1
+
+    if swiglu_count > 0:
+        patched.append(f"swiglu:{swiglu_count}")
+    if rmsnorm_count > 0:
+        patched.append(f"rmsnorm:{rmsnorm_count}")
+    if _liger_ext is not None and hasattr(_liger_ext, "LigerFusedLinearCrossEntropyLoss"):
+        patched.append("flce")
+    elif _cce_linear_ce is not None:
+        patched.append("cce")
+
+    return {
+        "available": bool(patched),
+        "patched": patched,
+        "flce": bool(_liger_ext is not None and hasattr(_liger_ext, "LigerFusedLinearCrossEntropyLoss")),
+        "cce": bool(_cce_linear_ce is not None),
+    }
+
+
 class LigerFusedCrossEntropy(nn.Module):
     def __init__(self, ignore_index=-100, chunk_size=128):
         super().__init__()
@@ -90,16 +163,19 @@ class LigerFusedCrossEntropy(nn.Module):
         self.chunk_size = chunk_size
 
     def forward(self, hidden_states, weight, targets, bias=None):
-        if _liger_ext is not None and hidden_states.is_cuda and hasattr(_liger_ext, "LigerFusedLinearCrossEntropyLoss"):
-            loss_fn = _liger_ext.LigerFusedLinearCrossEntropyLoss(ignore_index=self.ignore_index)
-            return loss_fn(weight, hidden_states.reshape(-1, hidden_states.size(-1)), targets.reshape(-1), bias=bias)
-        return chunked_linear_cross_entropy(
-            hidden_states, weight, targets, bias=bias,
-            ignore_index=self.ignore_index, chunk_size=self.chunk_size
+        return fused_linear_cross_entropy(
+            hidden_states,
+            weight,
+            targets,
+            bias=bias,
+            ignore_index=self.ignore_index,
+            chunk_size=self.chunk_size,
         )
 
 
 def fused_rms_norm(x, weight, eps=1e-6):
+    if x.is_cuda and _liger_rms_fn is not None:
+        return _liger_rms_fn.apply(x, weight, eps, 0.0, "llama", False)
     if hasattr(F, "rms_norm"):
         return F.rms_norm(x, weight.shape, weight, eps)
     xf = x.float()
@@ -107,4 +183,6 @@ def fused_rms_norm(x, weight, eps=1e-6):
 
 
 def fused_swiglu(x, w1, w2, w3):
+    if x.is_cuda and _liger_silu_mul_fn is not None:
+        return F.linear(_liger_silu_mul_fn.apply(F.linear(x, w1), F.linear(x, w2)), w3)
     return F.linear(F.silu(F.linear(x, w1)) * F.linear(x, w2), w3)

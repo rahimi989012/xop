@@ -12,7 +12,19 @@ from .data_sources import (
 from .diffusion import MaskedDiffusionScheduler
 from .dpo import PreferenceDataset, build_dpo_example, compute_sequence_logprobs, dpo_loss, train_dpo
 from .grpo import GRPOTrainer, compute_group_advantages, grpo_loss, rule_based_json_reward, rule_based_syntax_reward
+from .optimizers import AdamMini, ApolloMini, MuonHybrid
 from .packing import PackedDataset, pack_sequences, packed_collate_fn, packing_stats
+from .peft import (
+    DEFAULT_PEFT_TARGETS,
+    LoRALinear,
+    apply_peft,
+    build_peft_param_groups,
+    export_merged_state_dict,
+    has_peft_adapters,
+    load_peft_adapter_state_dict,
+    merge_peft_weights,
+    peft_adapter_state_dict,
+)
 from .trainer import (
     build_optimizer_and_scheduler,
     compute_loss,

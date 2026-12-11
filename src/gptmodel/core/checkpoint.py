@@ -2,14 +2,15 @@ import json
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file, safe_open, save_model
+from safetensors.torch import load_file, safe_open, save_file, save_model
 
 from .model import GPT
 
 
 def model_config_dict(model, extra=None):
-    attn0 = model.blocks[0].self_attention
-    ff0 = model.blocks[0].feed_forward
+    blk0 = getattr(model.blocks[0], "_orig_mod", model.blocks[0])
+    attn0 = blk0.self_attention
+    ff0 = blk0.feed_forward
     config = {
         "vocab_size": model.token_embedding.num_embeddings,
         "pad_id": model.pad_id,
@@ -19,16 +20,16 @@ def model_config_dict(model, extra=None):
         "kv_heads": getattr(attn0, "kv_heads", getattr(attn0, "heads", 8)),
         "head_dim": getattr(attn0, "head_dim", None),
         "rms_norm_eps": getattr(model, "rms_norm_eps", None),
-        "dropout": model.blocks[0].dropout.p,
+        "dropout": blk0.dropout.p,
         "max_length": model.max_length,
         "use_checkpointing": model.use_checkpointing,
         "rope_scaling_factor": attn0.rope.scaling_factor if hasattr(attn0, "rope") else 1.0,
         "rope_scaling": getattr(model, "rope_scaling", None),
         "window_size": model.window_size,
         "sink_tokens": model.sink_tokens,
-        "use_moe": model.blocks[0].use_moe,
-        "num_experts": model.blocks[0].num_experts,
-        "moe_top_k": model.blocks[0].moe_top_k,
+        "use_moe": blk0.use_moe,
+        "num_experts": blk0.num_experts,
+        "moe_top_k": blk0.moe_top_k,
         "qkv_bias": (attn0.queries.bias is not None) if hasattr(attn0, "queries") else False,
         "attn_out_bias": (attn0.fc_out.bias is not None) if hasattr(attn0, "fc_out") else False,
         "qk_norm": getattr(attn0, "qk_norm", True),
@@ -97,9 +98,27 @@ def load_gpt_model(path, device):
     return loaded_model.to(device).eval()
 
 
+def save_state_dict_safetensors(state_dict, config, path):
+    clean = {}
+    for k, v in state_dict.items():
+        nk = k.replace("._orig_mod.", ".")
+        if nk.startswith("_orig_mod."):
+            nk = nk[len("_orig_mod."):]
+        clean[nk] = v.detach().contiguous()
+    if "token_embedding.weight" in clean and "fc_out.weight" in clean:
+        te = clean["token_embedding.weight"]
+        fc = clean["fc_out.weight"]
+        if te.data_ptr() == fc.data_ptr() or torch.equal(te, fc):
+            clean.pop("token_embedding.weight")
+    save_file(clean, str(path), metadata={"config": json.dumps(config)})
+
+
 def save_model_safetensors(model, path, extra=None):
     config = model_config_dict(model, extra)
-
+    has_orig_mod = any("_orig_mod" in k for k in model.state_dict().keys())
+    if has_orig_mod:
+        save_state_dict_safetensors(model.state_dict(), config, path)
+        return
     save_model(model, path, metadata={"config": json.dumps(config)})
 
 

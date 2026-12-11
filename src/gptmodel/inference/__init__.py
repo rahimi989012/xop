@@ -27,7 +27,14 @@ from .generation import (
     speculative_predict,
 )
 from .grammar import AtomicToolSchemaProcessor, GrammarLogitsProcessor, JsonGrammar, ToolCallGrammar
-from .kernels import LigerFusedCrossEntropy, chunked_linear_cross_entropy, fused_rms_norm, fused_swiglu
+from .kernels import (
+    LigerFusedCrossEntropy,
+    apply_liger_kernels,
+    chunked_linear_cross_entropy,
+    fused_linear_cross_entropy,
+    fused_rms_norm,
+    fused_swiglu,
+)
 from .kv_compression import KIVIQuantizedKVCache, PyramidKVCacheManager, SnapKVEvictor
 from .kv_ultra import (
     DMCAccumulator,

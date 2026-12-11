@@ -51,11 +51,11 @@ def compute_loss(
 ):
     with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
         if use_chunked_ce and not return_outputs:
-            from ..inference.kernels import chunked_linear_cross_entropy
+            from ..inference.kernels import fused_linear_cross_entropy
             res = model(input_ids, position_ids=position_ids, document_ids=document_ids, return_hidden_states=True)
             hidden = res[-1] if len(res) == 4 else res[0]
             ignore_idx = getattr(criterion, "ignore_index", -100)
-            loss = chunked_linear_cross_entropy(
+            loss = fused_linear_cross_entropy(
                 hidden, model.fc_out.weight, labels,
                 bias=model.fc_out.bias, ignore_index=ignore_idx, chunk_size=chunk_size,
             )
