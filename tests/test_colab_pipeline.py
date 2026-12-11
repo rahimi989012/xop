@@ -364,9 +364,23 @@ class TestColabPipeline(unittest.TestCase):
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
         self.assertEqual(len(code_cells), 4)
+        cell3_src = "".join(code_cells[2]["source"])
+        self.assertIn("!python -u", cell3_src)
         for cell in code_cells:
-            src = "".join(cell["source"])
-            ast.parse(src)
+            lines = []
+            in_bang = False
+            for line in cell["source"]:
+                stripped = line.lstrip()
+                if in_bang:
+                    in_bang = line.rstrip().endswith("\\")
+                    continue
+                if stripped.startswith("!"):
+                    indent = line[: len(line) - len(stripped)]
+                    lines.append(f"{indent}pass\n")
+                    in_bang = line.rstrip().endswith("\\")
+                    continue
+                lines.append(line)
+            ast.parse("".join(lines))
 
 
 if __name__ == "__main__":
