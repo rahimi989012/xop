@@ -608,7 +608,14 @@ def train_sft(
             del adapter_sd
             print(f"[train_colab_sft] restored {n_loaded} adapter layers from {resume_dir}", flush=True)
 
-    liger_info = apply_liger_kernels(model) if use_liger else {"available": False, "patched": []}
+    eff_compile = select_compile_mode(
+        compile_mode, compile_model, all_model_params, vram_gb, device.type == "cuda"
+    )
+    liger_info = (
+        apply_liger_kernels(model, patch_blocks=(eff_compile == "off"))
+        if use_liger
+        else {"available": False, "patched": []}
+    )
     if liger_info["available"]:
         print(f"[train_colab_sft] kernels={','.join(liger_info['patched'])}", flush=True)
 
@@ -720,9 +727,13 @@ def train_sft(
         if rope is not None and hasattr(rope, "prewarm"):
             rope.prewarm(max(max_seq_len, model.max_length), device)
 
-    eff_compile = select_compile_mode(
-        compile_mode, compile_model, all_model_params, vram_gb, device.type == "cuda"
-    )
+    if eff_compile in ("block", "full"):
+        try:
+            torch._dynamo.config.cache_size_limit = max(
+                int(getattr(torch._dynamo.config, "cache_size_limit", 8)), 64
+            )
+        except Exception:
+            pass
     if eff_compile == "block":
         for i in range(len(model.blocks)):
             model.blocks[i] = torch.compile(model.blocks[i])

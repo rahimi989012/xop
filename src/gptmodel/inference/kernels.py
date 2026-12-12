@@ -1,5 +1,3 @@
-import types
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -116,28 +114,42 @@ def fused_linear_cross_entropy(hidden_states, weight, targets, bias=None, ignore
     )
 
 
-def _make_liger_rmsnorm_forward(eps_val):
-    def _forward(self, x):
+def liger_silu_mul(a, b):
+    if _liger_silu_mul_fn is not None and a.is_cuda:
+        return _liger_silu_mul_fn.apply(a, b)
+    return F.silu(a) * b
+
+
+class LigerRMSNormModule(nn.Module):
+    def __init__(self, norm_module):
+        super().__init__()
+        self.normalized_shape = norm_module.normalized_shape
+        self.eps = float(norm_module.eps) if norm_module.eps is not None else 1e-6
+        self.weight = norm_module.weight
+
+    def forward(self, x):
         if x.is_cuda and _liger_rms_fn is not None and self.weight is not None:
-            return _liger_rms_fn.apply(x, self.weight, eps_val, 0.0, "llama", False)
+            return _liger_rms_fn.apply(x, self.weight, self.eps, 0.0, "llama", False)
         return F.rms_norm(x, self.normalized_shape, self.weight, self.eps)
 
-    return _forward
 
-
-def apply_liger_kernels(model):
+def apply_liger_kernels(model, patch_blocks=True):
     patched = []
     swiglu_count = 0
     rmsnorm_count = 0
 
-    for mod in model.modules():
-        if _liger_silu_mul_fn is not None and hasattr(mod, "_liger_silu_mul"):
-            mod._liger_silu_mul = _liger_silu_mul_fn.apply
-            swiglu_count += 1
-        elif _liger_rms_fn is not None and isinstance(mod, nn.RMSNorm) and mod.weight is not None:
-            eps_val = float(mod.eps) if mod.eps is not None else 1e-6
-            mod.forward = types.MethodType(_make_liger_rmsnorm_forward(eps_val), mod)
-            rmsnorm_count += 1
+    if patch_blocks:
+        for mod in model.modules():
+            if _liger_silu_mul_fn is not None and hasattr(mod, "_use_liger"):
+                mod._use_liger = True
+                swiglu_count += 1
+
+        if _liger_rms_fn is not None:
+            for parent in list(model.modules()):
+                for child_name, child in list(parent._modules.items()):
+                    if isinstance(child, nn.RMSNorm) and child.weight is not None:
+                        parent._modules[child_name] = LigerRMSNormModule(child)
+                        rmsnorm_count += 1
 
     if swiglu_count > 0:
         patched.append(f"swiglu:{swiglu_count}")

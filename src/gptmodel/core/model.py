@@ -6,6 +6,11 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 try:
+    from liger_kernel.ops.swiglu import LigerSiLUMulFunction as _liger_silu_mul_fn
+except Exception:
+    _liger_silu_mul_fn = None
+
+try:
     import flashinfer
 except ImportError:
     flashinfer = None
@@ -36,6 +41,8 @@ def _flex_attention_available(device):
 
 
 def _run_flex_attention(q, k, v, block_mask, enable_gqa=False):
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return _flex_attention_fn(q, k, v, block_mask=block_mask, enable_gqa=enable_gqa)
     global _COMPILED_FLEX_ATTN
     if _COMPILED_FLEX_ATTN is None:
         _COMPILED_FLEX_ATTN = torch.compile(_flex_attention_fn)
@@ -139,11 +146,11 @@ class SwiGLU(nn.Module):
         self.w1 = nn.Linear(d_model, hidden_dim, bias=False)
         self.w2 = nn.Linear(d_model, hidden_dim, bias=False)
         self.w3 = nn.Linear(hidden_dim, d_model, bias=False)
-        self._liger_silu_mul = None
+        self._use_liger = False
 
     def forward(self, x):
-        if self._liger_silu_mul is not None and x.is_cuda:
-            return self.w3(self._liger_silu_mul(self.w1(x), self.w2(x)))
+        if self._use_liger and _liger_silu_mul_fn is not None and x.is_cuda:
+            return self.w3(_liger_silu_mul_fn.apply(self.w1(x), self.w2(x)))
         return self.w3(F.silu(self.w1(x)) * self.w2(x))
 
 
