@@ -47,7 +47,7 @@ def resolve_amp(device):
 def compute_loss(
     model, input_ids, labels, criterion, device_type, amp_dtype, use_amp,
     moe_aux_weight=0.0, position_ids=None, document_ids=None, return_outputs=False,
-    use_chunked_ce=False, chunk_size=128,
+    use_chunked_ce=False, chunk_size=128, z_loss_weight=0.0, dft_weight=0.0,
 ):
     with torch.amp.autocast(device_type=device_type, dtype=amp_dtype, enabled=use_amp):
         if use_chunked_ce and not return_outputs:
@@ -58,6 +58,7 @@ def compute_loss(
             loss = fused_linear_cross_entropy(
                 hidden, model.fc_out.weight, labels,
                 bias=model.fc_out.bias, ignore_index=ignore_idx, chunk_size=chunk_size,
+                z_loss_weight=z_loss_weight, dft_weight=dft_weight,
             )
             outputs = None
         else:

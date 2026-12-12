@@ -30,10 +30,18 @@ def model_config_dict(model, extra=None):
         "use_moe": blk0.use_moe,
         "num_experts": blk0.num_experts,
         "moe_top_k": blk0.moe_top_k,
-        "qkv_bias": (attn0.queries.bias is not None) if hasattr(attn0, "queries") else False,
+        "qkv_bias": (
+            (attn0.qkv_proj.bias is not None)
+            if getattr(attn0, "qkv_proj", None) is not None
+            else ((attn0.queries.bias is not None) if getattr(attn0, "queries", None) is not None else False)
+        ),
         "attn_out_bias": (attn0.fc_out.bias is not None) if hasattr(attn0, "fc_out") else False,
         "qk_norm": getattr(attn0, "qk_norm", True),
-        "intermediate_size": ff0.w1.out_features if hasattr(ff0, "w1") else None,
+        "intermediate_size": (
+            ff0.hidden_dim
+            if hasattr(ff0, "hidden_dim")
+            else (ff0.w1.out_features if getattr(ff0, "w1", None) is not None else None)
+        ),
         "rope_base": attn0.rope.base if hasattr(attn0, "rope") else 10000,
         "rope_interleaved": attn0.rope.interleaved if hasattr(attn0, "rope") else True,
         "scale_embeddings": getattr(model, "scale_embeddings", True),
@@ -98,13 +106,42 @@ def load_gpt_model(path, device):
     return loaded_model.to(device).eval()
 
 
-def save_state_dict_safetensors(state_dict, config, path):
-    clean = {}
+def unfuse_state_dict(state_dict, config):
+    heads = int(config["heads"])
+    kv_heads = int(config.get("kv_heads") or heads)
+    head_dim = int(config.get("head_dim") or (int(config["embed_size"]) // heads))
+    q_dim = heads * head_dim
+    kv_dim = kv_heads * head_dim
+
+    out = {}
     for k, v in state_dict.items():
         nk = k.replace("._orig_mod.", ".")
         if nk.startswith("_orig_mod."):
             nk = nk[len("_orig_mod."):]
-        clean[nk] = v.detach().contiguous()
+        if nk.endswith(".self_attention.qkv_proj.weight"):
+            pref = nk[: -len("qkv_proj.weight")]
+            wq, wk, wv = v.detach().split((q_dim, kv_dim, kv_dim), dim=0)
+            out[pref + "queries.weight"] = wq.contiguous()
+            out[pref + "keys.weight"] = wk.contiguous()
+            out[pref + "values.weight"] = wv.contiguous()
+        elif nk.endswith(".self_attention.qkv_proj.bias"):
+            pref = nk[: -len("qkv_proj.bias")]
+            bq, bk, bv = v.detach().split((q_dim, kv_dim, kv_dim), dim=0)
+            out[pref + "queries.bias"] = bq.contiguous()
+            out[pref + "keys.bias"] = bk.contiguous()
+            out[pref + "values.bias"] = bv.contiguous()
+        elif nk.endswith(".feed_forward.gate_up_proj.weight"):
+            pref = nk[: -len("gate_up_proj.weight")]
+            w1, w2 = v.detach().chunk(2, dim=0)
+            out[pref + "w1.weight"] = w1.contiguous()
+            out[pref + "w2.weight"] = w2.contiguous()
+        else:
+            out[nk] = v.detach().contiguous()
+    return out
+
+
+def save_state_dict_safetensors(state_dict, config, path):
+    clean = unfuse_state_dict(state_dict, config)
     if "token_embedding.weight" in clean and "fc_out.weight" in clean:
         te = clean["token_embedding.weight"]
         fc = clean["fc_out.weight"]
@@ -115,9 +152,13 @@ def save_state_dict_safetensors(state_dict, config, path):
 
 def save_model_safetensors(model, path, extra=None):
     config = model_config_dict(model, extra)
-    has_orig_mod = any("_orig_mod" in k for k in model.state_dict().keys())
-    if has_orig_mod:
-        save_state_dict_safetensors(model.state_dict(), config, path)
+    sd = model.state_dict()
+    needs_clean = any(
+        ("_orig_mod" in k or ".qkv_proj." in k or ".gate_up_proj." in k)
+        for k in sd.keys()
+    )
+    if needs_clean:
+        save_state_dict_safetensors(sd, config, path)
         return
     save_model(model, path, metadata={"config": json.dumps(config)})
 

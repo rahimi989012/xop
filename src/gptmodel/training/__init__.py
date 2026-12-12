@@ -10,8 +10,28 @@ from .data_sources import (
     xlam_to_conversations,
 )
 from .diffusion import MaskedDiffusionScheduler
-from .dpo import PreferenceDataset, build_dpo_example, compute_sequence_logprobs, dpo_loss, train_dpo
-from .grpo import GRPOTrainer, compute_group_advantages, grpo_loss, rule_based_json_reward, rule_based_syntax_reward
+from .dpo import (
+    PreferenceDataset,
+    build_dpo_example,
+    compute_sequence_logprobs,
+    dpo_loss,
+    orpo_loss,
+    simpo_loss,
+    train_dpo,
+    train_preference,
+)
+from .grpo import (
+    GRPOTrainer,
+    compute_dr_grpo_advantages,
+    compute_group_advantages,
+    dapo_loss,
+    grpo_loss,
+    gspo_loss,
+    has_reward_variance,
+    rule_based_json_reward,
+    rule_based_syntax_reward,
+    rule_based_tool_call_reward,
+)
 from .optimizers import AdamMini, ApolloMini, MuonHybrid
 from .packing import PackedDataset, pack_sequences, packed_collate_fn, packing_stats
 from .peft import (

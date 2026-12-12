@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-DEFAULT_PEFT_TARGETS = ("queries", "keys", "values", "fc_out", "w1", "w2", "w3")
+DEFAULT_PEFT_TARGETS = ("queries", "keys", "values", "qkv_proj", "fc_out", "w1", "w2", "gate_up_proj", "w3")
 
 
 class LoRALinear(nn.Module):
@@ -40,9 +40,12 @@ class LoRALinear(nn.Module):
 
         if self.use_dora:
             with torch.no_grad():
-                col_norm = self.base.weight.float().norm(dim=1).to(dtype)
+                row_norm_sq = self.base.weight.float().pow(2).sum(dim=1)
+                col_norm = row_norm_sq.clamp(min=1e-12).sqrt().to(dtype)
+            self.register_buffer("base_norm_sq", row_norm_sq, persistent=False)
             self.magnitude = nn.Parameter(col_norm)
         else:
+            self.register_buffer("base_norm_sq", None, persistent=False)
             self.register_parameter("magnitude", None)
 
     @property
@@ -61,6 +64,17 @@ class LoRALinear(nn.Module):
             w_eff = w_eff * (self.magnitude.float().unsqueeze(1) / norm)
         return w_eff.to(self.base.weight.dtype)
 
+    def _dora_row_norm(self):
+        with torch.no_grad():
+            wa = F.linear(self.base.weight, self.lora_A).float()
+            b_f = self.lora_B.float()
+            a_f = self.lora_A.float()
+            cross = (b_f * wa).sum(dim=1)
+            aa = a_f @ a_f.t()
+            ba_sq = ((b_f @ aa) * b_f).sum(dim=1)
+            norm_sq = self.base_norm_sq + (2.0 * self.scaling) * cross + (self.scaling * self.scaling) * ba_sq
+            return norm_sq.clamp(min=1e-12).sqrt()
+
     def forward(self, x):
         if not self.use_dora:
             base_out = self.base(x)
@@ -70,9 +84,7 @@ class LoRALinear(nn.Module):
         base_no_bias = F.linear(x, self.base.weight, None)
         lora_out = F.linear(F.linear(self.lora_dropout(x), self.lora_A), self.lora_B) * self.scaling
         combined = base_no_bias + lora_out
-        with torch.no_grad():
-            delta = (self.lora_B.float() @ self.lora_A.float()) * self.scaling
-            w_norm = (self.base.weight.float() + delta).norm(dim=1).clamp(min=1e-6)
+        w_norm = self._dora_row_norm()
         scale = (self.magnitude.float() / w_norm).to(x.dtype)
         out = combined * scale
         if self.base.bias is not None:

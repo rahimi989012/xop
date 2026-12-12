@@ -143,15 +143,47 @@ class RotaryEmbedding:
 class SwiGLU(nn.Module):
     def __init__(self, d_model, hidden_dim):
         super().__init__()
+        self.d_model = d_model
+        self.hidden_dim = hidden_dim
         self.w1 = nn.Linear(d_model, hidden_dim, bias=False)
         self.w2 = nn.Linear(d_model, hidden_dim, bias=False)
         self.w3 = nn.Linear(hidden_dim, d_model, bias=False)
+        self.gate_up_proj = None
         self._use_liger = False
 
+    def fuse_gate_up(self):
+        if self.gate_up_proj is not None or self.w1 is None or self.w2 is None:
+            return
+        with torch.no_grad():
+            w = torch.cat([self.w1.weight.data, self.w2.weight.data], dim=0).contiguous()
+            proj = nn.Linear(self.d_model, 2 * self.hidden_dim, bias=False, device=w.device, dtype=w.dtype)
+            proj.weight.data.copy_(w)
+        self.gate_up_proj = proj
+        self.w1 = None
+        self.w2 = None
+
+    def unfuse_gate_up(self):
+        if self.gate_up_proj is None:
+            return
+        with torch.no_grad():
+            w1_d, w2_d = self.gate_up_proj.weight.data.chunk(2, dim=0)
+            l1 = nn.Linear(self.d_model, self.hidden_dim, bias=False, device=w1_d.device, dtype=w1_d.dtype)
+            l2 = nn.Linear(self.d_model, self.hidden_dim, bias=False, device=w2_d.device, dtype=w2_d.dtype)
+            l1.weight.data.copy_(w1_d.contiguous())
+            l2.weight.data.copy_(w2_d.contiguous())
+        self.w1 = l1
+        self.w2 = l2
+        self.gate_up_proj = None
+
     def forward(self, x):
+        if self.gate_up_proj is not None:
+            gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        else:
+            gate = self.w1(x)
+            up = self.w2(x)
         if self._use_liger and _liger_silu_mul_fn is not None and x.is_cuda:
-            return self.w3(_liger_silu_mul_fn.apply(self.w1(x), self.w2(x)))
-        return self.w3(F.silu(self.w1(x)) * self.w2(x))
+            return self.w3(_liger_silu_mul_fn.apply(gate, up))
+        return self.w3(F.silu(gate) * up)
 
 
 class MultiHeadSelfAttention(nn.Module):
@@ -210,6 +242,7 @@ class MultiHeadSelfAttention(nn.Module):
         self.values = nn.Linear(embed_size, self.kv_heads * self.head_dim, bias=qkv_bias)
         self.keys = nn.Linear(embed_size, self.kv_heads * self.head_dim, bias=qkv_bias)
         self.queries = nn.Linear(embed_size, self.q_dim, bias=qkv_bias)
+        self.qkv_proj = None
         self.fc_out = nn.Linear(self.q_dim, embed_size, bias=attn_out_bias)
         self.rope = RotaryEmbedding(self.head_dim, base=rope_base, scaling_factor=rope_scaling_factor, rope_scaling=rope_scaling, interleaved=rope_interleaved)
         if qk_norm:
@@ -231,11 +264,57 @@ class MultiHeadSelfAttention(nn.Module):
         else:
             self.flex_attn = None
 
+    def fuse_qkv(self):
+        if self.qkv_proj is not None or self.queries is None or self.keys is None or self.values is None:
+            return
+        with torch.no_grad():
+            has_bias = self.queries.bias is not None
+            w = torch.cat([self.queries.weight.data, self.keys.weight.data, self.values.weight.data], dim=0).contiguous()
+            proj = nn.Linear(self.embed_size, w.size(0), bias=has_bias, device=w.device, dtype=w.dtype)
+            proj.weight.data.copy_(w)
+            if has_bias:
+                b = torch.cat([self.queries.bias.data, self.keys.bias.data, self.values.bias.data], dim=0).contiguous()
+                proj.bias.data.copy_(b)
+        self.qkv_proj = proj
+        self.queries = None
+        self.keys = None
+        self.values = None
+
+    def unfuse_qkv(self):
+        if self.qkv_proj is None:
+            return
+        kv_dim = self.kv_heads * self.head_dim
+        with torch.no_grad():
+            has_bias = self.qkv_proj.bias is not None
+            wq, wk, wv = self.qkv_proj.weight.data.split((self.q_dim, kv_dim, kv_dim), dim=0)
+            lq = nn.Linear(self.embed_size, self.q_dim, bias=has_bias, device=wq.device, dtype=wq.dtype)
+            lk = nn.Linear(self.embed_size, kv_dim, bias=has_bias, device=wk.device, dtype=wk.dtype)
+            lv = nn.Linear(self.embed_size, kv_dim, bias=has_bias, device=wv.device, dtype=wv.dtype)
+            lq.weight.data.copy_(wq.contiguous())
+            lk.weight.data.copy_(wk.contiguous())
+            lv.weight.data.copy_(wv.contiguous())
+            if has_bias:
+                bq, bk, bv = self.qkv_proj.bias.data.split((self.q_dim, kv_dim, kv_dim), dim=0)
+                lq.bias.data.copy_(bq.contiguous())
+                lk.bias.data.copy_(bk.contiguous())
+                lv.bias.data.copy_(bv.contiguous())
+        self.queries = lq
+        self.keys = lk
+        self.values = lv
+        self.qkv_proj = None
+
     def forward(self, x, mask=None, past_key=None, past_value=None, is_causal=False, position_ids=None, cache_position=None):
         N, seq_len, _ = x.shape
-        q = self.queries(x).view(N, seq_len, self.heads, self.head_dim).transpose(1, 2)
-        k = self.keys(x).view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
-        v = self.values(x).view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
+        if self.qkv_proj is not None:
+            kv_dim = self.kv_heads * self.head_dim
+            q, k, v = self.qkv_proj(x).split((self.q_dim, kv_dim, kv_dim), dim=-1)
+            q = q.view(N, seq_len, self.heads, self.head_dim).transpose(1, 2)
+            k = k.view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
+            v = v.view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
+        else:
+            q = self.queries(x).view(N, seq_len, self.heads, self.head_dim).transpose(1, 2)
+            k = self.keys(x).view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
+            v = self.values(x).view(N, seq_len, self.kv_heads, self.head_dim).transpose(1, 2)
 
         if self.qk_norm:
             q = self.q_norm(q)
@@ -814,6 +893,7 @@ class GPT(nn.Module):
         token_merge_ratio=0.0,
         head_dim=None,
         rms_norm_eps=None,
+        neftune_alpha=0.0,
     ):
         super().__init__()
         self.embed_size = embed_size
@@ -833,6 +913,7 @@ class GPT(nn.Module):
         self.rms_norm_eps = rms_norm_eps
         self.use_flex_attention = False
         self.checkpoint_every_k = 1
+        self.neftune_alpha = float(neftune_alpha)
 
         self.token_embedding = nn.Embedding(vocab_size, embed_size, padding_idx=pad_id)
         if use_engram:
@@ -940,6 +1021,28 @@ class GPT(nn.Module):
                 return q_idx >= 0
         return _create_block_mask(mask_mod, B=N, H=None, Q_LEN=seq_len, KV_LEN=seq_len, device=x.device)
 
+    def fuse_projections(self):
+        for blk in self.blocks:
+            raw = getattr(blk, "_orig_mod", blk)
+            attn = getattr(raw, "self_attention", None)
+            if attn is not None and hasattr(attn, "fuse_qkv"):
+                attn.fuse_qkv()
+            ff = getattr(raw, "feed_forward", None)
+            if ff is not None and hasattr(ff, "fuse_gate_up"):
+                ff.fuse_gate_up()
+        return self
+
+    def unfuse_projections(self):
+        for blk in self.blocks:
+            raw = getattr(blk, "_orig_mod", blk)
+            attn = getattr(raw, "self_attention", None)
+            if attn is not None and hasattr(attn, "unfuse_qkv"):
+                attn.unfuse_qkv()
+            ff = getattr(raw, "feed_forward", None)
+            if ff is not None and hasattr(ff, "unfuse_gate_up"):
+                ff.unfuse_gate_up()
+        return self
+
     def moe_aux_loss(self):
         losses = [
             block.feed_forward.load_balancing_loss()
@@ -1010,6 +1113,9 @@ class GPT(nn.Module):
         tok_emb = self.token_embedding(input_ids)
         if self.scale_embeddings:
             tok_emb = tok_emb * math.sqrt(self.embed_size)
+        if self.training and self.neftune_alpha > 0.0:
+            mag = self.neftune_alpha / math.sqrt(float(tok_emb.size(1) * tok_emb.size(2)))
+            tok_emb = tok_emb + torch.empty_like(tok_emb).uniform_(-mag, mag)
         x = self.dropout(tok_emb)
         if self.engram is not None:
             x = self.engram(x, input_ids=input_ids)

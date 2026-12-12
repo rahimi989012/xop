@@ -537,6 +537,10 @@ def train_sft(
     checkpoint_every_k=0,
     use_flex_attention=True,
     use_liger=True,
+    fuse_projections=True,
+    z_loss_weight=1e-4,
+    dft_weight=0.0,
+    neftune_alpha=0.0,
     peft_mode="none",
     lora_rank=64,
     lora_alpha=0,
@@ -586,6 +590,19 @@ def train_sft(
     model.use_checkpointing = bool(grad_checkpointing)
     model.checkpoint_every_k = eff_ckpt_k
     model.use_flex_attention = bool(use_flex_attention and packed)
+    model.neftune_alpha = float(neftune_alpha)
+
+    adapter_sd_resume = None
+    eff_fuse = bool(fuse_projections)
+    if peft_mode != "none" and resume_dir is not None and (resume_dir / "adapter_state.pt").exists():
+        adapter_sd_resume = torch.load(str(resume_dir / "adapter_state.pt"), map_location="cpu")
+        if any(".queries.lora_A" in k or ".w1.lora_A" in k for k in adapter_sd_resume.keys()):
+            eff_fuse = False
+        elif any(".qkv_proj.lora_A" in k or ".gate_up_proj.lora_A" in k for k in adapter_sd_resume.keys()):
+            eff_fuse = True
+
+    if eff_fuse and hasattr(model, "fuse_projections"):
+        model.fuse_projections()
 
     peft_meta = None
     if peft_mode != "none":
@@ -598,14 +615,13 @@ def train_sft(
             dropout=lora_dropout,
         )
         print(
-            f"[train_colab_sft] peft={peft_mode} rank={lora_rank} lora+={lora_plus_ratio}x "
+            f"[train_colab_sft] peft={peft_mode} rank={lora_rank} lora+={lora_plus_ratio}x fused_proj={eff_fuse} "
             f"trainable={peft_meta['trainable_params']:,} ({peft_meta['trainable_pct']:.2f}%)",
             flush=True,
         )
-        if resume_dir is not None and (resume_dir / "adapter_state.pt").exists():
-            adapter_sd = torch.load(str(resume_dir / "adapter_state.pt"), map_location="cpu")
-            n_loaded = load_peft_adapter_state_dict(model, adapter_sd)
-            del adapter_sd
+        if adapter_sd_resume is not None:
+            n_loaded = load_peft_adapter_state_dict(model, adapter_sd_resume)
+            del adapter_sd_resume
             print(f"[train_colab_sft] restored {n_loaded} adapter layers from {resume_dir}", flush=True)
 
     eff_compile = select_compile_mode(
@@ -793,6 +809,8 @@ def train_sft(
                 return_outputs=False,
                 use_chunked_ce=chunked_ce,
                 chunk_size=ce_chunk_size,
+                z_loss_weight=z_loss_weight,
+                dft_weight=dft_weight,
             )
 
             scaled_loss = loss / max(grad_accum, 1)
@@ -1010,6 +1028,10 @@ def parse_args(argv=None):
     p.add_argument("--checkpoint-every-k", type=int, default=0)
     p.add_argument("--no-flex-attention", action="store_true")
     p.add_argument("--no-liger", action="store_true")
+    p.add_argument("--no-fuse-projections", action="store_true")
+    p.add_argument("--z-loss-weight", type=float, default=1e-4)
+    p.add_argument("--dft-weight", type=float, default=0.0)
+    p.add_argument("--neftune-alpha", type=float, default=0.0)
     p.add_argument("--peft", choices=["none", "dora", "rslora", "lora"], default="none")
     p.add_argument("--lora-rank", type=int, default=64)
     p.add_argument("--lora-alpha", type=int, default=0)
@@ -1058,6 +1080,10 @@ def main(argv=None):
         checkpoint_every_k=args.checkpoint_every_k,
         use_flex_attention=not args.no_flex_attention,
         use_liger=not args.no_liger,
+        fuse_projections=not args.no_fuse_projections,
+        z_loss_weight=args.z_loss_weight,
+        dft_weight=args.dft_weight,
+        neftune_alpha=args.neftune_alpha,
         peft_mode=args.peft,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,

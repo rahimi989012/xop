@@ -25,7 +25,7 @@ except ImportError:
 
 class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight, targets, bias, ignore_index, chunk_size):
+    def forward(ctx, hidden, weight, targets, bias, ignore_index, chunk_size, z_loss_weight, dft_weight):
         flat_h = hidden.reshape(-1, hidden.size(-1))
         flat_t = targets.reshape(-1)
         total_valid = (flat_t != ignore_index).sum()
@@ -33,6 +33,8 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         ctx.ignore_index = ignore_index
         ctx.chunk_size = chunk_size
         ctx.orig_shape = hidden.shape
+        ctx.z_loss_weight = float(z_loss_weight)
+        ctx.dft_weight = float(dft_weight)
 
         if total_valid == 0:
             return hidden.sum() * 0.0
@@ -43,10 +45,28 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
                 h_c = flat_h[start:end].to(weight.dtype)
+                t_c = flat_t[start:end]
                 logits_c = F.linear(h_c, weight, bias).float()
-                loss_sum = loss_sum + F.cross_entropy(
-                    logits_c, flat_t[start:end], ignore_index=ignore_index, reduction="sum"
-                )
+                if ctx.z_loss_weight == 0.0 and ctx.dft_weight == 0.0:
+                    loss_sum = loss_sum + F.cross_entropy(
+                        logits_c, t_c, ignore_index=ignore_index, reduction="sum"
+                    )
+                else:
+                    valid = t_c != ignore_index
+                    if not valid.any():
+                        continue
+                    lse = torch.logsumexp(logits_c, dim=-1)
+                    safe_t = torch.where(valid, t_c, torch.zeros_like(t_c))
+                    tgt_logit = logits_c.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
+                    ce = lse - tgt_logit
+                    if ctx.dft_weight > 0.0:
+                        prob_t = torch.exp(-ce).clamp(0.0, 1.0)
+                        tok_w = (1.0 - ctx.dft_weight) + ctx.dft_weight * prob_t
+                        ce = ce * tok_w
+                    total_c = ce
+                    if ctx.z_loss_weight > 0.0:
+                        total_c = total_c + ctx.z_loss_weight * (lse * lse)
+                    loss_sum = loss_sum + torch.where(valid, total_c, torch.zeros_like(total_c)).sum()
         return loss_sum / total_valid.float()
 
     @staticmethod
@@ -54,6 +74,8 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         flat_h, weight, flat_t, bias, total_valid = ctx.saved_tensors
         ignore_index = ctx.ignore_index
         chunk_size = ctx.chunk_size
+        z_w = ctx.z_loss_weight
+        dft_w = ctx.dft_weight
 
         grad_h = torch.zeros_like(flat_h) if ctx.needs_input_grad[0] else None
         grad_w = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
@@ -62,7 +84,7 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         if total_valid == 0:
             if grad_h is not None:
                 grad_h = grad_h.view(ctx.orig_shape)
-            return grad_h, grad_w, None, grad_b, None, None
+            return grad_h, grad_w, None, grad_b, None, None, None, None
 
         scale = grad_output.float() / total_valid.float()
         N = flat_h.size(0)
@@ -72,12 +94,28 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
                 h_c = flat_h[start:end].to(weight.dtype)
                 t_c = flat_t[start:end]
                 logits_c = F.linear(h_c, weight, bias).float()
-                probs_c = F.softmax(logits_c, dim=-1)
                 valid = t_c != ignore_index
-                if valid.any():
-                    row_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+                if not valid.any():
+                    continue
+                probs_c = F.softmax(logits_c, dim=-1)
+                row_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+
+                if dft_w == 0.0 and z_w == 0.0:
                     probs_c[row_idx, t_c[row_idx]] -= 1.0
-                probs_c = probs_c * valid.unsqueeze(-1).float() * scale
+                    probs_c = probs_c * valid.unsqueeze(-1).float() * scale
+                else:
+                    lse = torch.logsumexp(logits_c, dim=-1)
+                    if dft_w > 0.0:
+                        safe_t = torch.where(valid, t_c, torch.zeros_like(t_c))
+                        prob_t = probs_c.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
+                        tok_w = (1.0 - dft_w) + dft_w * prob_t
+                    else:
+                        tok_w = torch.ones_like(lse)
+                    prob_mult = tok_w + (2.0 * z_w) * lse
+                    probs_c = probs_c * prob_mult.unsqueeze(-1)
+                    probs_c[row_idx, t_c[row_idx]] -= tok_w[row_idx]
+                    probs_c = probs_c * valid.unsqueeze(-1).float() * scale
+
                 d_logits = probs_c.to(weight.dtype)
 
                 if grad_h is not None:
@@ -89,28 +127,66 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
 
         if grad_h is not None:
             grad_h = grad_h.view(ctx.orig_shape)
-        return grad_h, grad_w, None, grad_b, None, None
+        return grad_h, grad_w, None, grad_b, None, None, None, None
 
 
-def chunked_linear_cross_entropy(hidden_states, weight, targets, bias=None, ignore_index=-100, chunk_size=128):
+def chunked_linear_cross_entropy(
+    hidden_states,
+    weight,
+    targets,
+    bias=None,
+    ignore_index=-100,
+    chunk_size=128,
+    z_loss_weight=0.0,
+    dft_weight=0.0,
+):
     return _ChunkedLinearCrossEntropyFn.apply(
-        hidden_states, weight, targets, bias, ignore_index, chunk_size
+        hidden_states,
+        weight,
+        targets,
+        bias,
+        ignore_index,
+        chunk_size,
+        float(z_loss_weight),
+        float(dft_weight),
     )
 
 
-def fused_linear_cross_entropy(hidden_states, weight, targets, bias=None, ignore_index=-100, chunk_size=128):
-    if hidden_states.is_cuda:
+def fused_linear_cross_entropy(
+    hidden_states,
+    weight,
+    targets,
+    bias=None,
+    ignore_index=-100,
+    chunk_size=128,
+    z_loss_weight=0.0,
+    dft_weight=0.0,
+):
+    if hidden_states.is_cuda and dft_weight == 0.0:
         if _liger_ext is not None and hasattr(_liger_ext, "LigerFusedLinearCrossEntropyLoss"):
-            loss_fn = _liger_ext.LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
+            try:
+                loss_fn = _liger_ext.LigerFusedLinearCrossEntropyLoss(
+                    ignore_index=ignore_index,
+                    lse_square_scale=float(z_loss_weight),
+                )
+            except TypeError:
+                loss_fn = _liger_ext.LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
             flat_h = hidden_states.reshape(-1, hidden_states.size(-1)).to(weight.dtype)
             flat_t = targets.reshape(-1)
             if (flat_t != ignore_index).any():
                 return loss_fn(weight, flat_h, flat_t, bias=bias)
             return hidden_states.sum() * 0.0
-        if _cce_linear_ce is not None and bias is None:
+        if _cce_linear_ce is not None and bias is None and z_loss_weight == 0.0:
             return _cce_linear_ce(hidden_states.to(weight.dtype), weight, targets, ignore_index=ignore_index)
     return chunked_linear_cross_entropy(
-        hidden_states, weight, targets, bias=bias, ignore_index=ignore_index, chunk_size=chunk_size
+        hidden_states,
+        weight,
+        targets,
+        bias=bias,
+        ignore_index=ignore_index,
+        chunk_size=chunk_size,
+        z_loss_weight=z_loss_weight,
+        dft_weight=dft_weight,
     )
 
 
@@ -169,10 +245,12 @@ def apply_liger_kernels(model, patch_blocks=True):
 
 
 class LigerFusedCrossEntropy(nn.Module):
-    def __init__(self, ignore_index=-100, chunk_size=128):
+    def __init__(self, ignore_index=-100, chunk_size=128, z_loss_weight=0.0, dft_weight=0.0):
         super().__init__()
         self.ignore_index = ignore_index
         self.chunk_size = chunk_size
+        self.z_loss_weight = float(z_loss_weight)
+        self.dft_weight = float(dft_weight)
 
     def forward(self, hidden_states, weight, targets, bias=None):
         return fused_linear_cross_entropy(
@@ -182,6 +260,8 @@ class LigerFusedCrossEntropy(nn.Module):
             bias=bias,
             ignore_index=self.ignore_index,
             chunk_size=self.chunk_size,
+            z_loss_weight=self.z_loss_weight,
+            dft_weight=self.dft_weight,
         )
 
 

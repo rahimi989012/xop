@@ -1,11 +1,97 @@
+from collections import OrderedDict
 import json
 from pathlib import Path
+import threading
 
 from ..core.checkpoint import load_gpt_model, load_gpt_model_safetensors
+from ..core.model import MultiHeadSelfAttention
 from ..core.utils import get_device
 from ..inference.generation import build_prompt, generate, generate_events
 from ..inference.grammar import AtomicToolSchemaProcessor
 from ..tokenization.tokenizer import QwenTokenizer, Tokenizer
+
+
+def _longest_common_prefix(a, b):
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
+class PrefixKVCache:
+    def __init__(self, max_entries=2, min_prefix_tokens=16):
+        self.max_entries = max(0, int(max_entries))
+        self.min_prefix_tokens = max(1, int(min_prefix_tokens))
+        self._entries = OrderedDict()
+        self._next_id = 0
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
+    def match(self, token_ids, device=None):
+        if self.max_entries <= 0:
+            return 0, None, None
+        toks = tuple(int(t) for t in token_ids)
+        max_allowed = len(toks) - 1
+        if max_allowed < self.min_prefix_tokens:
+            with self._lock:
+                self.misses += 1
+            return 0, None, None
+        with self._lock:
+            best_key = None
+            best_lcp = 0
+            best_entry = None
+            for key, entry in self._entries.items():
+                cached_toks, ck, cv = entry
+                if device is not None and ck and ck[0].device != device:
+                    continue
+                lcp = min(_longest_common_prefix(cached_toks, toks), max_allowed)
+                if lcp > best_lcp:
+                    best_lcp = lcp
+                    best_key = key
+                    best_entry = entry
+            if best_lcp >= self.min_prefix_tokens and best_entry is not None:
+                self._entries.move_to_end(best_key)
+                self.hits += 1
+                _, ck, cv = best_entry
+                pk = [k[:, :, :best_lcp, :] for k in ck]
+                pv = [v[:, :, :best_lcp, :] for v in cv]
+                return best_lcp, pk, pv
+            self.misses += 1
+            return 0, None, None
+
+    def put(self, token_ids, past_keys, past_values):
+        if self.max_entries <= 0 or past_keys is None or past_values is None:
+            return
+        if len(past_keys) == 0 or past_keys[0] is None or past_keys[0].dim() != 4:
+            return
+        toks = tuple(int(t) for t in token_ids)
+        kv_len = int(past_keys[0].size(2))
+        valid_len = min(len(toks), kv_len)
+        if valid_len < self.min_prefix_tokens:
+            return
+        toks = toks[:valid_len]
+        ck = [k[:, :, :valid_len, :].detach() for k in past_keys]
+        cv = [v[:, :, :valid_len, :].detach() for v in past_values]
+        with self._lock:
+            replace_key = None
+            for key, (cached_toks, _, _) in self._entries.items():
+                if cached_toks == toks or (len(cached_toks) <= len(toks) and toks[:len(cached_toks)] == cached_toks):
+                    replace_key = key
+                    break
+            if replace_key is not None:
+                self._entries[replace_key] = (toks, ck, cv)
+                self._entries.move_to_end(replace_key)
+            else:
+                self._next_id += 1
+                self._entries[self._next_id] = (toks, ck, cv)
+                while len(self._entries) > self.max_entries:
+                    self._entries.popitem(last=False)
 
 
 class BaseModelBackend:
@@ -52,6 +138,9 @@ class ModelEngine(BaseModelBackend):
         logits_processor=None,
         model=None,
         tokenizer=None,
+        enable_prefix_cache=True,
+        prefix_cache_max_entries=2,
+        prefix_cache_min_tokens=16,
     ):
         self.device = device or get_device()
         if model is not None:
@@ -96,6 +185,48 @@ class ModelEngine(BaseModelBackend):
         }
         self.logits_processor = logits_processor
         self.stop_ids = list(self._default_stop_ids())
+        self.prefix_cache = (
+            PrefixKVCache(max_entries=prefix_cache_max_entries, min_prefix_tokens=prefix_cache_min_tokens)
+            if enable_prefix_cache
+            else None
+        )
+
+    @property
+    def prefix_cache_hits(self):
+        return 0 if self.prefix_cache is None else self.prefix_cache.hits
+
+    @property
+    def prefix_cache_misses(self):
+        return 0 if self.prefix_cache is None else self.prefix_cache.misses
+
+    def clear_prefix_cache(self):
+        if self.prefix_cache is not None:
+            self.prefix_cache.clear()
+
+    def _can_prefix_cache(self, prompt_ids):
+        if self.prefix_cache is None or self.prefix_cache.max_entries <= 0:
+            return False
+        if prompt_ids.dim() != 2 or prompt_ids.size(0) != 1 or prompt_ids.size(1) <= self.prefix_cache.min_prefix_tokens:
+            return False
+        if (
+            getattr(self.model, "window_size", None) is not None
+            or getattr(self.model, "duo_heads_mask", None) is not None
+            or getattr(self.model, "token_merger", None) is not None
+            or getattr(self.model, "use_dmc", False)
+        ):
+            return False
+        blocks = getattr(self.model, "blocks", None)
+        if not blocks:
+            return False
+        for b in blocks:
+            raw = getattr(b, "_orig_mod", b)
+            attn = getattr(raw, "self_attention", None)
+            if not isinstance(attn, MultiHeadSelfAttention) or getattr(attn, "dmc", None) is not None:
+                return False
+        pad_id = getattr(self.model, "pad_id", None)
+        if pad_id is not None and bool((prompt_ids == pad_id).any().item()):
+            return False
+        return True
 
     def _is_qwen(self):
         return isinstance(self.tokenizer, QwenTokenizer)
@@ -182,6 +313,11 @@ class ModelEngine(BaseModelBackend):
         trimmed = self._trim_messages_to_budget(messages, req_max)
         prompt_ids, gen_max = self._fit_prompt_and_budget(self._encode_messages(trimmed), req_max)
         proc = self._processor_for_tools(tool_specs)
+        use_cache = self._can_prefix_cache(prompt_ids)
+        prefix_len, past_keys, past_values = (0, None, None)
+        kv_out = {} if use_cache else None
+        if use_cache:
+            prefix_len, past_keys, past_values = self.prefix_cache.match(prompt_ids[0].tolist(), device=prompt_ids.device)
         gen_ids = generate(
             self.model,
             self.tokenizer,
@@ -196,7 +332,13 @@ class ModelEngine(BaseModelBackend):
             logits_processor=proc,
             no_repeat_ngram_size=8,
             repeat_cycle_limit=3,
+            past_keys=past_keys,
+            past_values=past_values,
+            prefix_len=prefix_len,
+            kv_out=kv_out,
         )
+        if kv_out and "past_keys" in kv_out:
+            self.prefix_cache.put(kv_out["token_ids"], kv_out["past_keys"], kv_out["past_values"])
         text = self.tokenizer.decode(gen_ids, skip_special=True)
         if stop:
             for s in stop:
@@ -211,6 +353,11 @@ class ModelEngine(BaseModelBackend):
         trimmed = self._trim_messages_to_budget(messages, req_max)
         prompt_ids, gen_max = self._fit_prompt_and_budget(self._encode_messages(trimmed), req_max)
         proc = self._processor_for_tools(tool_specs)
+        use_cache = self._can_prefix_cache(prompt_ids)
+        prefix_len, past_keys, past_values = (0, None, None)
+        kv_out = {} if use_cache else None
+        if use_cache:
+            prefix_len, past_keys, past_values = self.prefix_cache.match(prompt_ids[0].tolist(), device=prompt_ids.device)
         gen = generate_events(
             self.model,
             self.tokenizer,
@@ -225,6 +372,10 @@ class ModelEngine(BaseModelBackend):
             logits_processor=proc,
             no_repeat_ngram_size=8,
             repeat_cycle_limit=3,
+            past_keys=past_keys,
+            past_values=past_values,
+            prefix_len=prefix_len,
+            kv_out=kv_out,
         )
         acc_ids = []
         prev_text = ""
@@ -249,3 +400,5 @@ class ModelEngine(BaseModelBackend):
                     yield delta
         finally:
             gen.close()
+            if kv_out and "past_keys" in kv_out:
+                self.prefix_cache.put(kv_out["token_ids"], kv_out["past_keys"], kv_out["past_values"])

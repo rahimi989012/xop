@@ -37,6 +37,10 @@ def generate(
     logits_processor=None,
     no_repeat_ngram_size=0,
     repeat_cycle_limit=0,
+    past_keys=None,
+    past_values=None,
+    prefix_len=0,
+    kv_out=None,
 ):
     device = prompt_ids.device
 
@@ -44,7 +48,15 @@ def generate(
 
     stop = {tokenizer.eos_id} | set(stop_ids or ())
 
-    logits, past_keys, past_values = model(prompt_ids, last_only=True)
+    if past_keys is not None and past_values is not None and 0 < int(prefix_len) < prompt_ids.size(1):
+        logits, past_keys, past_values = model(
+            prompt_ids[:, int(prefix_len):],
+            past_keys=past_keys,
+            past_values=past_values,
+            last_only=True,
+        )
+    else:
+        logits, past_keys, past_values = model(prompt_ids, last_only=True)
 
     next_logits = logits[:, -1, :]
 
@@ -93,6 +105,23 @@ def generate(
         )
 
         next_logits = logits[:, -1, :]
+
+    if (
+        kv_out is not None
+        and past_keys is not None
+        and past_values is not None
+        and len(past_keys) > 0
+        and past_keys[0] is not None
+        and past_keys[0].dim() == 4
+    ):
+        all_ids = prompt_ids[0].tolist() + generated
+        valid_len = min(len(all_ids), int(past_keys[0].size(2)))
+        out_k, out_v = past_keys, past_values
+        if valid_len < int(past_keys[0].size(2)):
+            out_k, out_v = _slice_caches(past_keys, past_values, valid_len)
+        kv_out["token_ids"] = all_ids[:valid_len]
+        kv_out["past_keys"] = out_k
+        kv_out["past_values"] = out_v
 
     return generated
 
@@ -197,6 +226,10 @@ def generate_stream(
     logits_processor=None,
     no_repeat_ngram_size=0,
     repeat_cycle_limit=0,
+    past_keys=None,
+    past_values=None,
+    prefix_len=0,
+    kv_out=None,
 ):
     device = prompt_ids.device
 
@@ -204,49 +237,79 @@ def generate_stream(
 
     stop = {tokenizer.eos_id, tokenizer.assistant_end_id} | set(stop_ids or ())
 
-    logits, past_keys, past_values = model(prompt_ids, last_only=True)
-
-    next_logits = logits[:, -1, :]
-
-    generated = torch.zeros((1, 0), dtype=torch.long, device=device)
     gen_list = []
+    cur_keys = None
+    cur_values = None
 
-    for _ in range(max_new_tokens):
-
-        step_logits = next_logits.clone()
-
-        if tokenizer.pad_id not in stop:
-            step_logits[:, tokenizer.pad_id] = -float("inf")
-
-        step_logits = apply_repetition_penalty(step_logits, generated, repetition_penalty)
-
-        step_logits = apply_no_repeat_ngram(step_logits, gen_list, ngram_size=no_repeat_ngram_size)
-
-        if logits_processor is not None:
-            step_logits = logits_processor(gen_list, step_logits)
-
-        token = apply_sampling(step_logits, temperature, top_k, top_p, min_p)
-
-        token_id = token.item()
-
-        if token_id in stop:
-            break
-
-        gen_list.append(token_id)
-        if repeat_cycle_limit and has_repeat_cycle(gen_list, min_period=2, max_period=24, min_repeats=repeat_cycle_limit):
-            break
-
-        yield token_id
-
-        generated = torch.cat([generated, token], dim=1)
-
-        logits, past_keys, past_values = model(
-            token,
-            past_keys=past_keys,
-            past_values=past_values
-        )
+    try:
+        if past_keys is not None and past_values is not None and 0 < int(prefix_len) < prompt_ids.size(1):
+            logits, cur_keys, cur_values = model(
+                prompt_ids[:, int(prefix_len):],
+                past_keys=past_keys,
+                past_values=past_values,
+                last_only=True,
+            )
+        else:
+            logits, cur_keys, cur_values = model(prompt_ids, last_only=True)
 
         next_logits = logits[:, -1, :]
+
+        generated = torch.zeros((1, 0), dtype=torch.long, device=device)
+
+        for _ in range(max_new_tokens):
+
+            step_logits = next_logits.clone()
+
+            if tokenizer.pad_id not in stop:
+                step_logits[:, tokenizer.pad_id] = -float("inf")
+
+            step_logits = apply_repetition_penalty(step_logits, generated, repetition_penalty)
+
+            step_logits = apply_no_repeat_ngram(step_logits, gen_list, ngram_size=no_repeat_ngram_size)
+
+            if logits_processor is not None:
+                step_logits = logits_processor(gen_list, step_logits)
+
+            token = apply_sampling(step_logits, temperature, top_k, top_p, min_p)
+
+            token_id = token.item()
+
+            if token_id in stop:
+                break
+
+            gen_list.append(token_id)
+            if repeat_cycle_limit and has_repeat_cycle(gen_list, min_period=2, max_period=24, min_repeats=repeat_cycle_limit):
+                gen_list.pop()
+                break
+
+            yield token_id
+
+            generated = torch.cat([generated, token], dim=1)
+
+            logits, cur_keys, cur_values = model(
+                token,
+                past_keys=cur_keys,
+                past_values=cur_values
+            )
+
+            next_logits = logits[:, -1, :]
+    finally:
+        if (
+            kv_out is not None
+            and cur_keys is not None
+            and cur_values is not None
+            and len(cur_keys) > 0
+            and cur_keys[0] is not None
+            and cur_keys[0].dim() == 4
+        ):
+            all_ids = prompt_ids[0].tolist() + gen_list
+            valid_len = min(len(all_ids), int(cur_keys[0].size(2)))
+            out_k, out_v = cur_keys, cur_values
+            if valid_len < int(cur_keys[0].size(2)):
+                out_k, out_v = _slice_caches(cur_keys, cur_values, valid_len)
+            kv_out["token_ids"] = all_ids[:valid_len]
+            kv_out["past_keys"] = out_k
+            kv_out["past_values"] = out_v
 
 
 @torch.no_grad()
@@ -264,6 +327,10 @@ def generate_events(
     logits_processor=None,
     no_repeat_ngram_size=0,
     repeat_cycle_limit=0,
+    past_keys=None,
+    past_values=None,
+    prefix_len=0,
+    kv_out=None,
 ):
     control_map = {}
     for attr, name in (
@@ -292,6 +359,10 @@ def generate_events(
         logits_processor=logits_processor,
         no_repeat_ngram_size=no_repeat_ngram_size,
         repeat_cycle_limit=repeat_cycle_limit,
+        past_keys=past_keys,
+        past_values=past_values,
+        prefix_len=prefix_len,
+        kv_out=kv_out,
     ):
         cname = control_map.get(int(tok_id))
         if cname is not None:

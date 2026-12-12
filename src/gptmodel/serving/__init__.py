@@ -1,4 +1,4 @@
-from .engine import BaseModelBackend, ModelEngine
+from .engine import BaseModelBackend, ModelEngine, PrefixKVCache
 from .gateway import build_litellm_config, serve_gateway, write_litellm_config
 from .protocols import (
     anthropic_to_internal,
