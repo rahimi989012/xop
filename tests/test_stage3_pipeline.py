@@ -484,6 +484,9 @@ class TestStage3Pipeline(unittest.TestCase):
         self.assertIn("--z-loss-weight", cell2)
         self.assertIn("merge_checkpoints", cell3)
         self.assertIn("export_to_hf", cell3)
+        for nb_name in ("colab_train.ipynb", "colab_train_stage2.ipynb", "colab_train_stage3.ipynb"):
+            nb_txt = (ROOT / "notebooks" / nb_name).read_text(encoding="utf-8")
+            self.assertIn("tokenizers>=0.20,<1.0", nb_txt)
         for cell in code_cells:
             lines = []
             in_bang = False
@@ -499,6 +502,83 @@ class TestStage3Pipeline(unittest.TestCase):
                     continue
                 lines.append(line)
             ast.parse("".join(lines))
+
+    def test_qwen_tokenizer_lazy_imports_and_v1_compile_compat(self):
+        from gptmodel.tokenization.tokenizer import QwenTokenizer
+
+        tok_src = (ROOT / "src" / "gptmodel" / "tokenization" / "tokenizer.py").read_text(encoding="utf-8")
+        tree = ast.parse(tok_src)
+        top_imports = [
+            node.module
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module
+        ]
+        self.assertNotIn("tokenizers.pre_tokenizers", top_imports)
+        self.assertNotIn("tokenizers.decoders", top_imports)
+        self.assertNotIn("tokenizers.models", top_imports)
+
+        class FakeAdded:
+            def __init__(self, content):
+                self.content = content
+
+        class FakeEnc:
+            def __init__(self, ids):
+                self.ids = ids
+
+        class FakeCompiled:
+            def __init__(self, vocab):
+                self._vocab = dict(vocab)
+                self._inv = {v: k for k, v in self._vocab.items()}
+
+            def get_added_tokens_decoder(self):
+                return {v: FakeAdded(k) for k, v in self._vocab.items() if k.startswith("<")}
+
+            def get_vocab(self, with_added_tokens=True):
+                return dict(self._vocab)
+
+            def get_vocab_size(self, with_added_tokens=True):
+                return len(self._vocab)
+
+            def token_to_id(self, s):
+                return self._vocab.get(s)
+
+            def id_to_token(self, i):
+                return self._inv.get(i)
+
+            def encode(self, text, add_special_tokens=False):
+                return FakeEnc([self._vocab.get(text, 0)])
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(self._inv.get(i, "") for i in ids)
+
+        class FakeEditableV1:
+            def __init__(self):
+                self._vocab = {
+                    DEFAULT_CONTROL_TOKENS.endoftext: 0,
+                    DEFAULT_CONTROL_TOKENS.im_start: 1,
+                    DEFAULT_CONTROL_TOKENS.im_end: 2,
+                    "hello": 3,
+                }
+                self.compile_calls = 0
+
+            def add_special_tokens(self, tokens):
+                for t in tokens:
+                    s = t.content if hasattr(t, "content") else str(t)
+                    if s not in self._vocab:
+                        self._vocab[s] = len(self._vocab)
+                return len(tokens)
+
+            def compile(self):
+                self.compile_calls += 1
+                return FakeCompiled(self._vocab)
+
+        editable = FakeEditableV1()
+        compiled = QwenTokenizer._ensure_control_tokens(editable, DEFAULT_CONTROL_TOKENS, register_atomic=True)
+        tok = QwenTokenizer(compiled)
+        self.assertGreaterEqual(editable.compile_calls, 2)
+        self.assertEqual(tok.encode("hello"), [3])
+        self.assertEqual(tok.decode([3]), "hello")
+        self.assertEqual(tok.tool_call_start_id, editable._vocab[DEFAULT_CONTROL_TOKENS.tool_call_start])
 
 
 if __name__ == "__main__":

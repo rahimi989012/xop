@@ -7,11 +7,6 @@ from pathlib import Path
 
 from tokenizers import AddedToken
 from tokenizers import Tokenizer as RustTokenizer
-from tokenizers.decoders import ByteLevel as ByteLevelDecoder
-from tokenizers.models import BPE
-from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
-from tokenizers.pre_tokenizers import Sequence as PreTokenizerSequence
-from tokenizers.pre_tokenizers import Split
 
 from .control_tokens import ControlTokens, DEFAULT_CONTROL_TOKENS
 
@@ -269,9 +264,13 @@ class Tokenizer:
         return UNK_TOKEN
 
 
+def _compile_rust_tokenizer(rust_tok):
+    return rust_tok.compile() if hasattr(rust_tok, "compile") else rust_tok
+
+
 class QwenTokenizer:
     def __init__(self, rust_tokenizer, control=DEFAULT_CONTROL_TOKENS):
-        self._tok = rust_tokenizer
+        self._tok = _compile_rust_tokenizer(rust_tokenizer)
         self.control = control
 
         self.pad_id = self._resolve_id(control.endoftext, control.pad_id)
@@ -314,8 +313,9 @@ class QwenTokenizer:
 
     @classmethod
     def _ensure_control_tokens(cls, rust_tok, control, register_atomic=True):
-        existing_added = {t.content for t in rust_tok.get_added_tokens_decoder().values()}
-        vocab = rust_tok.get_vocab(with_added_tokens=True)
+        compiled = _compile_rust_tokenizer(rust_tok)
+        existing_added = {t.content for t in compiled.get_added_tokens_decoder().values()}
+        vocab = compiled.get_vocab(with_added_tokens=True)
         core_specials = [
             control.endoftext,
             control.im_start,
@@ -334,9 +334,10 @@ class QwenTokenizer:
         for s in core_specials:
             if s not in existing_added and s not in vocab:
                 to_add.append(AddedToken(s, single_word=False, lstrip=False, rstrip=False, normalized=False, special=True))
-        if to_add:
+        if to_add and hasattr(rust_tok, "add_special_tokens"):
             rust_tok.add_special_tokens(to_add)
-        return rust_tok
+            return _compile_rust_tokenizer(rust_tok)
+        return compiled
 
     @classmethod
     def load(cls, dir_or_file, control=DEFAULT_CONTROL_TOKENS, register_atomic=True):
@@ -358,6 +359,12 @@ class QwenTokenizer:
                 rust_tok = RustTokenizer.from_file(str(tok_p))
 
         if rust_tok is None:
+            from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+            from tokenizers.models import BPE
+            from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
+            from tokenizers.pre_tokenizers import Sequence as PreTokenizerSequence
+            from tokenizers.pre_tokenizers import Split
+
             bpe_model = BPE.from_file(str(vocab_p), str(merges_p))
             rust_tok = RustTokenizer(bpe_model)
             rust_tok.pre_tokenizer = PreTokenizerSequence([
